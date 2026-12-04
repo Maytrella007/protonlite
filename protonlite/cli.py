@@ -151,25 +151,46 @@ def _summary_dict(message: Any) -> dict[str, Any]:
     }
 
 
-def _cmd_mcp(args: argparse.Namespace) -> int:
-    # The MCP server lives behind the optional [mcp] extra so the base install
-    # stays light. Import it only when this runs, and point at the extra if it
-    # is missing instead of surfacing a bare ImportError.
+def _mcp_module(name: str):
+    """Import a module of the separate ``protonlite-mcp`` package, or say how to
+    install it and return None.
+
+    The MCP server and its send policy live in that package so a plain library
+    install stays light. These commands are kept as aliases of its own
+    ``protonlite-mcp`` command, which does not need the library's CLI.
+    """
+    import importlib
+
     try:
-        from protonlite_mcp.server import main as mcp_main
-    except ModuleNotFoundError:
-        print('the MCP server needs the extra: pip install "protonlite[mcp]"', file=sys.stderr)
+        return importlib.import_module(f"protonlite_mcp.{name}")
+    except ModuleNotFoundError as exc:
+        missing = (exc.name or "").split(".")[0]
+        if missing == "protonlite_mcp":
+            print(
+                "the MCP server is a separate package: pip install protonlite-mcp "
+                '(or pip install "protonlite[mcp]")',
+                file=sys.stderr,
+            )
+        else:
+            print(f"the MCP server needs {missing}: pip install --upgrade protonlite-mcp", file=sys.stderr)
+        return None
+
+
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    server = _mcp_module("server")
+    if server is None:
         return 1
-    mcp_main()
+    server.main()
     return 0
 
 
 def _print_policy() -> int:
     # Reuse the same status text the MCP server shows, so the CLI and the agent
-    # describe the policy identically. Neither import needs the [mcp] extra.
-    from protonlite_mcp import tools as _mcp_tools
-
-    print(_mcp_tools.email_policy_status())
+    # describe the policy identically.
+    mcp_tools = _mcp_module("tools")
+    if mcp_tools is None:
+        return 1
+    print(mcp_tools.email_policy_status())
     return 0
 
 
@@ -178,15 +199,17 @@ def _cmd_policy_show(args: argparse.Namespace) -> int:
 
 
 def _cmd_policy_allow(args: argparse.Namespace) -> int:
-    from protonlite_mcp import policy
-
+    policy = _mcp_module("policy")
+    if policy is None:
+        return 1
     policy.set_allowed(args.recipients)
     return _print_policy()
 
 
 def _cmd_policy_ceiling(args: argparse.Namespace) -> int:
-    from protonlite_mcp import policy
-
+    policy = _mcp_module("policy")
+    if policy is None:
+        return 1
     if args.clear:
         policy.set_locked(ceiling=None)
     elif args.recipients:
@@ -198,8 +221,9 @@ def _cmd_policy_ceiling(args: argparse.Namespace) -> int:
 
 
 def _cmd_policy_require_confirm(args: argparse.Namespace) -> int:
-    from protonlite_mcp import policy
-
+    policy = _mcp_module("policy")
+    if policy is None:
+        return 1
     policy.set_locked(require_confirmation=(args.state == "on"))
     return _print_policy()
 
@@ -265,12 +289,13 @@ def build_parser() -> argparse.ArgumentParser:
     send.set_defaults(func=_cmd_send)
 
     mcp_server = sub.add_parser(
-        "mcp", help='run the MCP server over stdio (needs the "protonlite[mcp]" extra)'
+        "mcp", help="run the MCP server over stdio (needs the protonlite-mcp package)"
     )
     mcp_server.set_defaults(func=_cmd_mcp)
 
     policy_p = sub.add_parser(
-        "policy", help="manage the MCP server's send policy (allowlist and confirmation)"
+        "policy",
+        help="manage the MCP server's send policy (needs the protonlite-mcp package)",
     )
     psub = policy_p.add_subparsers(dest="policy_cmd", required=True)
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "protonlite"
-version = "0.1.3"
+version = "0.2.0"
 description = "A small, unofficial Python client for Proton Mail, Calendar, Contacts and Drive -- no Bridge, no paid plan"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -25,9 +25,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# The MCP server that exposes protonlite to MCP clients (Cursor, Claude Code,
-# Claude Desktop). Installed with: pip install "protonlite[mcp]"
-mcp = ["mcp>=1.2,<2"]
+# The MCP server moved to its own package, protonlite-mcp, so it can be
+# installed and released on its own. This extra is kept as an alias of it:
+# pip install "protonlite[mcp]" and pip install protonlite-mcp are the same.
+mcp = ["protonlite-mcp>=0.2"]
 
 [project.urls]
 Homepage = "https://github.com/Maytrella007/protonlite"
@@ -35,7 +36,6 @@ Issues = "https://github.com/Maytrella007/protonlite/issues"
 
 [project.scripts]
 protonlite = "protonlite.cli:main"
-protonlite-mcp = "protonlite_mcp.server:main"
 
 [tool.setuptools]
-packages = ["protonlite", "protonlite_mcp"]
+packages = ["protonlite"]

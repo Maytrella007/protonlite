@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-04
+
+### Changed
+- **The MCP server moved to its own package and repo**,
+  [protonlite-mcp](https://github.com/Maytrella007/protonlite-mcp), so the server and the
+  library install, version and release separately. This package is the library and its CLI
+  again; it no longer ships `protonlite_mcp`.
+- `pip install "protonlite[mcp]"` still works: the `mcp` extra is now an alias that pulls
+  `protonlite-mcp`. The `protonlite mcp` and `protonlite policy ...` commands also still
+  work once that package is installed, as aliases of `protonlite-mcp` and `protonlite-mcp
+  policy ...`; without it they say which package to install instead of failing on an import.
+
+### Fixed
+- The send policy's deprecated `datetime.utcfromtimestamp` calls, which Python 3.12 warns
+  about, were replaced with timezone-aware equivalents (in the code that moved).
+
 ## [0.1.3] - 2026-10-22
 
 ### Added
