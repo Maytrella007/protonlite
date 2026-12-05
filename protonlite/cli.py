@@ -14,7 +14,12 @@ import sys
 from typing import Any
 
 from .client import DEFAULT_SESSION_PATH, SYSTEM_LABELS, ProtonMail
-from .errors import HumanVerificationRequired, ProtonError, TwoFactorRequired
+from .errors import (
+    HumanVerificationRequired,
+    ProtonError,
+    TwoFactorRequired,
+    VerificationRejected,
+)
 from .htmltext import render_body
 
 
@@ -30,46 +35,49 @@ def _cmd_login(args: argparse.Namespace) -> int:
         return 2
     token = getattr(args, "verification_token", "") or ""
     code = getattr(args, "totp_code", "") or ""
-    try:
-        client = ProtonMail.login(
-            username,
-            password.encode(),
-            session_path=args.session,
-            verification_token=token,
-            totp_code=code,
-        )
-    except TwoFactorRequired as needed:
-        print(f"\n{needed}")
-        if code or not sys.stdin.isatty():
+    interactive = sys.stdin.isatty()
+
+    def ask_code() -> str:
+        print("\nThis account needs the six-digit code from your authenticator app.")
+        return input("Six-digit code: ").strip()
+
+    # Two things can interrupt a sign-in, and either can come first: Proton's
+    # verification page, and the authenticator code. The code is asked for on
+    # the session that already authenticated, so the token is used only once.
+    while True:
+        try:
+            client = ProtonMail.login(
+                username,
+                password.encode(),
+                session_path=args.session,
+                verification_token=token,
+                totp_code=code,
+                totp_prompt=ask_code if interactive and not code else None,
+            )
+            break
+        except TwoFactorRequired as needed:
+            print(f"\n{needed}")
             return 1
-        code = input("Six-digit code: ").strip()
-        if not code:
-            return 2
-        client = ProtonMail.login(
-            username,
-            password.encode(),
-            session_path=args.session,
-            verification_token=token,
-            totp_code=code,
-        )
-    except HumanVerificationRequired as challenge:
-        # Proton points at a page where a person completes the check, then the
-        # same token is what gets the login through. Interactively we can wait
-        # right here; otherwise print it and let the caller come back with it.
-        print(f"\nProton wants verification before this login ({', '.join(challenge.methods)}).")
-        print(f"Open this and complete it:\n\n  {challenge.web_url}\n")
-        if not sys.stdin.isatty():
-            print("Then run the login again with:")
-            print(f"  --verification-token {challenge.token}")
-            return 1
-        input("Press Enter once it is done... ")
-        client = ProtonMail.login(
-            username,
-            password.encode(),
-            session_path=args.session,
-            verification_token=challenge.token,
-            totp_code=code,
-        )
+        except VerificationRejected:
+            if not token:
+                raise
+            print("\nProton did not accept that verification, or it was already used.")
+            if not interactive:
+                print("Run the login again without --verification-token to get a new link.")
+                return 1
+            token = ""
+        except HumanVerificationRequired as challenge:
+            # Proton points at a page where a person completes the check, then the
+            # same token is what gets the login through. Interactively we can wait
+            # right here; otherwise print it and let the caller come back with it.
+            print(f"\nProton wants verification before this login ({', '.join(challenge.methods)}).")
+            print(f"Open this and complete it:\n\n  {challenge.web_url}\n")
+            if not interactive:
+                print("Then run the login again with:")
+                print(f"  --verification-token {challenge.token}")
+                return 1
+            input("Press Enter once it is done... ")
+            token = challenge.token
 
     addresses = [a["Email"] for a in client.addresses()]
     print(f"logged in as {username}")

@@ -6,7 +6,7 @@ import base64
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from . import (
     calendar as _calendar,
@@ -127,6 +127,7 @@ class ProtonMail:
         verification_token: str = "",
         verification_method: str = "captcha",
         totp_code: str = "",
+        totp_prompt: Callable[[], str] | None = None,
         **api_kwargs: Any,
     ) -> "ProtonMail":
         path = Path(session_path) if session_path else None
@@ -138,7 +139,7 @@ class ProtonMail:
         api = ProtonAPI(on_session_change=persist, **api_kwargs)
         if verification_token:
             api.set_verification_token(verification_token, verification_method)
-        api.login(username, password, totp_code=totp_code)
+        api.login(username, password, totp_code=totp_code, totp_prompt=totp_prompt)
 
         # One passphrase for every key, derived from the primary user key's salt.
         salts = {s["ID"]: s["KeySalt"] for s in api.get("/core/v4/keys/salts")["KeySalts"]}
