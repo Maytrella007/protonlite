@@ -12,7 +12,7 @@ plan. `protonlite` talks to Proton's web API directly, so it works on a free acc
 end-to-end crypto is ported from **Proton's own MIT-licensed Go libraries**
 ([go-srp](https://github.com/ProtonMail/go-srp),
 [go-proton-api](https://github.com/ProtonMail/go-proton-api)). It stays MIT-licensed and
-dependency-light: just OpenPGP (`PGPy13`, a maintained fork of PGPy), `bcrypt` and `requests`. No CAPTCHA solver, no
+dependency-light: just OpenPGP (`PGPy13`, a maintained fork of PGPy), `bcrypt`, `requests` and `python-dateutil`. No CAPTCHA solver, no
 computer-vision stack -- a person completes Proton's verification page the same way Proton's
 own apps do.
 

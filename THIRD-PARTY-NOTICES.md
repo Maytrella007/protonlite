@@ -50,3 +50,4 @@ GPL-licensed Python client.
 | [PGPy13](https://pypi.org/project/PGPy13/) | BSD-3-Clause | OpenPGP: unlocks the account keys, decrypts bodies, wraps session keys. A fork of PGPy carrying the Python 3.13+ fix. |
 | [bcrypt](https://pypi.org/project/bcrypt/) | Apache-2.0 | Proton's password and key derivations are bcrypt-based. |
 | [requests](https://pypi.org/project/requests/) | Apache-2.0 | HTTP. |
+| [python-dateutil](https://pypi.org/project/python-dateutil/) | Apache-2.0 OR BSD-3-Clause | Expands recurring calendar events (RRULE) into their occurrences. |

@@ -103,6 +103,12 @@ class Message(MessageSummary):
         return htmltext.collapse(self.body)
 
 
+# Proton's CalendarEventsQueryType: part-day and full-day events, each inside the
+# window or starting before it (the latter carries series begun earlier).
+_EVENT_TYPES = (0, 1, 2, 3)
+_MAX_EVENT_PAGES = 50
+
+
 class ProtonMail:
     """A logged-in mailbox."""
 
@@ -469,22 +475,32 @@ class ProtonMail:
     ) -> list["_calendar.CalendarEvent"]:
         """Decrypt the events of a calendar that overlap [start, end] (epochs).
 
-        Proton caps a page at 100 events; a window with more is truncated. The
-        caller should treat exactly ``limit`` events back as "possibly more" and
-        narrow the range rather than report a partial agenda as complete.
+        Asks for all four event types Proton's own client asks for and follows
+        their pages, so the window is honoured however long the history is. A
+        recurring series comes back once from the API and is expanded here into
+        its occurrences inside the window. At most ``limit`` events are returned.
         """
         bundle = self._calendar_keyring(calendar_id)
-        payload = self.api.get(
-            f"/calendar/v1/{calendar_id}/events",
-            params={
-                "Start": start,
-                "End": end,
-                "Timezone": timezone,
-                "PageSize": min(max(limit, 1), 100),
-            },
-        )
-        events = [_calendar.decrypt_event(e, bundle) for e in payload.get("Events", [])]
-        return sorted(events, key=lambda e: e.start)
+        raw: dict[str, dict[str, Any]] = {}
+        for event_type in _EVENT_TYPES:
+            for page in range(_MAX_EVENT_PAGES):
+                payload = self.api.get(
+                    f"/calendar/v1/{calendar_id}/events",
+                    params={
+                        "Start": start,
+                        "End": end,
+                        "Timezone": timezone,
+                        "PageSize": 100,
+                        "Type": event_type,
+                        "Page": page,
+                    },
+                )
+                for item in payload.get("Events", []):
+                    raw.setdefault(item.get("ID", ""), item)
+                if not payload.get("More"):
+                    break
+        events = [_calendar.decrypt_event(item, bundle) for item in raw.values()]
+        return _calendar.expand_events(events, start, end)[: max(limit, 1)]
 
     def canonical_emails(self, emails: list[str]) -> dict[str, str]:
         """Ask Proton for the canonical form of each address (for attendee tokens)."""
