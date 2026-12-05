@@ -115,11 +115,23 @@ def decrypt_attachment(
         body = decrypted.message
         if isinstance(body, (bytes, bytearray)):
             return bytes(body)
-        # A text-format literal comes back as a latin-1 string; its bytes are
-        # recovered 1:1 through latin-1.
-        return body.encode("latin-1")
+        return _text_literal_bytes(decrypted, body)
     detail = "; ".join(failures) if failures else "no keys were available"
     raise ProtonError(f"could not decrypt the attachment ({detail})")
+
+
+def _text_literal_bytes(decrypted: "pgpy.PGPMessage", body: str) -> bytes:
+    """The bytes of a text literal, undoing the decoding pgpy applied to it.
+
+    pgpy reads a format "u" literal as UTF-8 and a format "t" one as latin-1,
+    so each is encoded back with the codec it was read with.
+    """
+    if getattr(decrypted._message, "format", "") == "u":
+        return body.encode("utf-8")
+    try:
+        return body.encode("latin-1")
+    except UnicodeEncodeError:
+        return body.encode("utf-8")
 
 
 def decrypt_token(
