@@ -54,3 +54,11 @@ class APIError(ProtonError):
         self.status = status
         self.code = code
         self.message = message
+
+
+class VerificationRejected(APIError):
+    """Proton did not accept the verification token sent with a login.
+
+    A token is good for one login; one that was already used, or never
+    completed, is answered with this.
+    """

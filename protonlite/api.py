@@ -18,7 +18,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -29,6 +29,7 @@ from .errors import (
     HumanVerificationRequired,
     SessionExpired,
     TwoFactorRequired,
+    VerificationRejected,
 )
 
 DEFAULT_HOST = "https://mail.proton.me/api"
@@ -44,6 +45,7 @@ _FIDO2 = 2
 _CODE_OK = 1000
 _CODE_HUMAN_VERIFICATION = 9001
 _CODE_BAD_CREDENTIALS = 8002
+_CODE_VERIFICATION_REJECTED = 12087
 _CODE_INVALID_TOKEN = 10013
 _CODE_MULTIPLE = 1001  # batch endpoints: see per-item Responses
 
@@ -210,6 +212,8 @@ class ProtonAPI:
                 web_url=details.get("WebUrl", ""),
                 expires_at=details.get("ExpiresAt"),
             )
+        if code == _CODE_VERIFICATION_REJECTED:
+            raise VerificationRejected(response.status_code, code, message)
         if code == _CODE_BAD_CREDENTIALS:
             raise AuthError("Proton rejected the username or password.")
         if response.status_code == 401 and authenticated:
@@ -297,14 +301,21 @@ class ProtonAPI:
     # -- authentication ---------------------------------------------------
 
     def login(
-        self, username: str, password: bytes, *, totp_code: str = ""
+        self,
+        username: str,
+        password: bytes,
+        *,
+        totp_code: str = "",
+        totp_prompt: Callable[[], str] | None = None,
     ) -> dict[str, Any]:
         """Run the SRP handshake. Returns the auth payload (scopes, password mode...).
 
         *totp_code* is the six-digit code from an authenticator app, needed only
         by accounts that have one. It cannot be supplied in advance usefully --
-        codes last about thirty seconds -- so a caller without one gets
-        :class:`TwoFactorRequired` and asks for it then.
+        codes last about thirty seconds -- so a caller that can ask a person
+        passes *totp_prompt* instead: a function returning the code, called
+        once the password has been accepted and answered on that same session.
+        A caller with neither gets :class:`TwoFactorRequired`.
         """
         info = self.post(
             "/auth/v4/info", json_body={"Username": username}, authenticated=False
@@ -342,12 +353,17 @@ class ProtonAPI:
 
         enabled = int((auth.get("2FA") or {}).get("Enabled") or 0)
         if enabled:
-            self._settle_second_factor(enabled, totp_code)
+            self._settle_second_factor(enabled, totp_code, totp_prompt)
 
         self._session_changed()
         return auth
 
-    def _settle_second_factor(self, enabled: int, code: str) -> None:
+    def _settle_second_factor(
+        self,
+        enabled: int,
+        code: str,
+        prompt: Callable[[], str] | None = None,
+    ) -> None:
         """Submit a one-time code, or explain exactly what is missing."""
         if not enabled & _TOTP:
             self._abandon_partial_session()
@@ -356,6 +372,12 @@ class ProtonAPI:
                 "client cannot do — a code from an authenticator app can be added in "
                 "Proton's settings as an alternative"
             )
+        if not code.strip() and prompt is not None:
+            try:
+                code = prompt() or ""
+            except BaseException:
+                self._abandon_partial_session()
+                raise
         if not code.strip():
             self._abandon_partial_session()
             raise TwoFactorRequired(
