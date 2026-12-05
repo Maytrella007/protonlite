@@ -22,7 +22,8 @@ import shutil
 import subprocess
 import tempfile
 import warnings
-from dataclasses import dataclass
+import datetime as _dt
+from dataclasses import dataclass, replace
 
 from . import crypto, send as _send
 from .crypto import KeyBundle
@@ -59,6 +60,9 @@ class CalendarEvent:
     organizer: str = ""
     rrule: str = ""
     num_attendees: int = 0
+    uid: str = ""
+    recurrence_id: int | None = None  # original start of the occurrence this event replaces
+    exdates: tuple[int, ...] = ()  # epochs of deleted occurrences
 
 
 def _unfold(ical: str) -> list[str]:
@@ -137,9 +141,117 @@ def decrypt_event(raw: dict, calendar_bundle: KeyBundle) -> CalendarEvent:
         location=fields.get("LOCATION", ""),
         description=fields.get("DESCRIPTION", ""),
         organizer=fields.get("ORGANIZER", ""),
-        rrule=fields.get("RRULE", ""),
+        rrule=raw.get("RRule") or fields.get("RRULE", ""),
         num_attendees=len(raw.get("Attendees") or []),
+        uid=raw.get("UID") or "",
+        recurrence_id=(
+            int(raw["RecurrenceID"]) if raw.get("RecurrenceID") is not None else None
+        ),
+        exdates=tuple(int(x) for x in raw.get("Exdates") or []),
     )
+
+
+#: Widest span, in seconds, by which a wall-clock window is padded so a DST shift
+#: or a timezone offset cannot hide an occurrence at its edge.
+_WINDOW_PAD = 2 * 86400
+#: Most occurrences read from one rule for one window.
+_MAX_OCCURRENCES = 2000
+
+
+def _overlaps(start: int, end: int, lo: int, hi: int) -> bool:
+    """Whether [start, end) touches the window [lo, hi]; an instant counts at its time."""
+    return start <= hi and (end > lo or start >= lo)
+
+
+def _naive_until(rule: str, tz: "object", full_day: bool) -> str:
+    """Rewrite UNTIL as a naive wall-clock value, which is what a naive DTSTART needs.
+
+    dateutil refuses an aware UNTIL with a naive DTSTART (and the reverse), so a
+    UTC UNTIL is moved into the event's timezone and a bare date runs to the end
+    of that day (an all-day event's date is the date itself).
+    """
+    parts = []
+    for part in rule.split(";"):
+        key, _, value = part.partition("=")
+        if key.upper() == "UNTIL":
+            value = value.strip()
+            if full_day or "T" not in value:
+                day = _dt.datetime.strptime(value[:8], "%Y%m%d")
+                until = day if full_day else day.replace(hour=23, minute=59, second=59)
+            elif value.endswith("Z"):
+                utc = _dt.datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(
+                    tzinfo=_dt.timezone.utc
+                )
+                until = utc.astimezone(tz).replace(tzinfo=None)
+            else:
+                until = _dt.datetime.strptime(value, "%Y%m%dT%H%M%S")
+            part = "UNTIL=" + until.strftime("%Y%m%dT%H%M%S")
+        parts.append(part)
+    return ";".join(parts)
+
+
+def occurrences(ev: CalendarEvent, lo: int, hi: int) -> list[tuple[int, int]] | None:
+    """The (start, end) epochs of a recurring event's occurrences overlapping [lo, hi].
+
+    Expansion is wall-clock in the event's own timezone, so a local 09:00 stays
+    09:00 across a DST change, and an all-day event recurs by date. Returns None
+    when the rule cannot be read, so the caller can fall back to the event itself.
+    """
+    from dateutil.rrule import rrulestr
+
+    try:
+        rule = ev.rrule.strip()
+        if rule.upper().startswith("RRULE:"):
+            rule = rule[6:]
+        if ev.full_day:
+            tz: "object" = _dt.timezone.utc
+        else:
+            from zoneinfo import ZoneInfo
+
+            try:
+                tz = ZoneInfo(ev.start_tz) if ev.start_tz else _dt.timezone.utc
+            except Exception:
+                tz = _dt.timezone.utc
+        duration = max(ev.end - ev.start, 0)
+        first = _dt.datetime.fromtimestamp(ev.start, tz).replace(tzinfo=None)
+        parsed = rrulestr(_naive_until(rule, tz, ev.full_day), dtstart=first)
+        wall_lo = _dt.datetime.fromtimestamp(lo - duration - _WINDOW_PAD, tz).replace(tzinfo=None)
+        wall_hi = _dt.datetime.fromtimestamp(hi + _WINDOW_PAD, tz).replace(tzinfo=None)
+        found: list[tuple[int, int]] = []
+        for wall in parsed.xafter(wall_lo, count=_MAX_OCCURRENCES, inc=True):
+            if wall > wall_hi:
+                break
+            begin = int(wall.replace(tzinfo=tz).timestamp())
+            if _overlaps(begin, begin + duration, lo, hi):
+                found.append((begin, begin + duration))
+        return found
+    except Exception:
+        return None
+
+
+def expand_events(events: list[CalendarEvent], lo: int, hi: int) -> list[CalendarEvent]:
+    """Events that overlap [lo, hi], with each recurring series replaced by its occurrences.
+
+    Deleted occurrences (Exdates) and occurrences replaced by an edited event of
+    the same UID (matched on its RecurrenceID) are dropped. The result is sorted
+    by start.
+    """
+    replaced = {(e.uid, e.recurrence_id) for e in events if e.recurrence_id is not None}
+    out: list[CalendarEvent] = []
+    for ev in events:
+        found = None
+        if ev.rrule and ev.recurrence_id is None:
+            found = occurrences(ev, lo, hi)
+        if found is None:
+            if _overlaps(ev.start, ev.end, lo, hi):
+                out.append(ev)
+            continue
+        skip = set(ev.exdates)
+        for begin, finish in found:
+            if begin in skip or (ev.uid, begin) in replaced:
+                continue
+            out.append(replace(ev, start=begin, end=finish))
+    return sorted(out, key=lambda e: e.start)
 
 
 def _escape(value: str) -> str:
