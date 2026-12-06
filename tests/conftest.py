@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import time
 from unittest import mock
 
 import pytest
@@ -72,9 +73,22 @@ class FakeProton:
     A verification token is accepted once; after that, and for any token the
     server never issued, it answers code 12087. ``/auth/v4`` without an
     accepted token answers 9001 with a fresh token.
+
+    *bind_tokens* makes a token good only on the SRP session it was issued for,
+    which is what the two open login reports imply. *reject_always* answers every
+    token with 12087, for the case of a check that never satisfies Proton.
     """
 
-    def __init__(self, *, spent: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        spent: tuple[str, ...] = (),
+        bind_tokens: bool = False,
+        reject_always: bool = False,
+        methods: tuple[str, ...] = ("captcha",),
+        expires_in: int | None = None,
+        reject_code: int = 12087,
+    ) -> None:
         self.log: list[tuple] = []
         self.issued = 0
         self.valid: set[str] = set()
@@ -85,6 +99,16 @@ class FakeProton:
         self.password_mode = 1
         #: The password the account's keys are really protected with.
         self.key_password = LOGIN_PASSWORD
+        self.bind_tokens = bind_tokens
+        self.reject_always = reject_always
+        self.methods = methods
+        self.expires_in = expires_in
+        self.reject_code = reject_code
+        #: Which SRP session each token was issued for, and how many were opened.
+        self.srp_sessions = 0
+        self.token_session: dict[str, str] = {}
+        #: The token type header that came back with each accepted token.
+        self.token_types: list[str] = []
 
     def _issue(self) -> str:
         self.issued += 1
@@ -106,24 +130,36 @@ class FakeProton:
             self.log.append((method, path))
 
         if (method, path) == ("POST", "/auth/v4/info"):
+            self.srp_sessions += 1
             return _Response(200, {
-                "Code": 1000, "Version": 4, "Modulus": "m", "SRPSession": "s",
+                "Code": 1000, "Version": 4, "Modulus": "m",
+                "SRPSession": f"s{self.srp_sessions}",
                 "Salt": base64.b64encode(b"s" * 10).decode(),
                 "ServerEphemeral": base64.b64encode(b"e").decode(),
             })
         if (method, path) == ("POST", "/auth/v4"):
+            srp_session = body.get("SRPSession")
             if token is None:
                 fresh = self._issue()
-                return _Response(422, {"Code": 9001, "Error": "verify", "Details": {
+                self.token_session[fresh] = srp_session
+                details = {
                     "HumanVerificationToken": fresh,
-                    "HumanVerificationMethods": ["captcha"],
+                    "HumanVerificationMethods": list(self.methods),
                     "WebUrl": self.web_url(fresh),
-                }})
-            if token not in self.valid:
+                }
+                if self.expires_in is not None:
+                    details["ExpiresAt"] = int(time.time()) + self.expires_in
+                return _Response(422, {"Code": 9001, "Error": "verify", "Details": details})
+            wrong_session = self.bind_tokens and self.token_session.get(token) != srp_session
+            if self.reject_always or token not in self.valid or wrong_session:
+                if self.reject_code == 8002:
+                    return _Response(401, {
+                        "Code": 8002, "Error": "Incorrect login credentials"})
                 return _Response(422, {"Code": 12087, "Error": "CAPTCHA validation failed"})
             self.valid.discard(token)
             self.spent.add(token)
             self.accepted.append(token)
+            self.token_types.append(sent.get("x-pm-human-verification-token-type"))
             return _Response(200, {
                 "Code": 1000, "UID": "uid", "AccessToken": "access",
                 "RefreshToken": "refresh", "2FA": {"Enabled": 1},

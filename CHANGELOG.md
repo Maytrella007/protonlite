@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-06
+
+### Fixed
+- **Proton's verification page is answered on the handshake that asked for it.** The login
+  used to raise, let the caller complete the page, and then start the whole sign-in again
+  carrying the token, which costs a second SRP handshake for nothing. `login` now takes
+  `verification_prompt=`, the same arrangement already used for the authenticator code, and
+  settles the check in place: one `/auth/v4/info` where there were two, measured against the
+  live service on 2026-12-06.
+- **A refused check no longer asks for ever.** Whatever Proton would not accept, the CLI
+  cleared the token and went round again, so the reader was sent back to the verification
+  page without end; against a server scripted to refuse, one run made nine `/auth/v4`
+  attempts and was still going. The library answers at most `verification_rounds` checks,
+  two by default, and the CLI retries a token given by hand once before it stops with a
+  reason.
+- **The token carries the method Proton asked for.** Proton names what it will take, which
+  can be a CAPTCHA, an email or an SMS. Every token was labelled `captcha` regardless. Only
+  `captcha` has been seen from Proton here, so what it does with a mislabelled token is not
+  known; sending back what it named costs nothing and removes the question.
+- **A check completed too late says so.** Proton sends the moment the challenge stops
+  counting and nothing read it. Two clocks run here and they are far apart: the login token
+  measured 1799 seconds, while a round inside Proton's own widget expired after about ninety.
+  Finishing after the token's deadline now raises `VerificationExpired` instead of sending a
+  token Proton has let go of, and the CLI prints the deadline before it waits.
+
+### Added
+- `VerificationExpired`.
+- `verification_prompt` and `verification_rounds` on `ProtonMail.login` and `ProtonAPI.login`.
+- `verification_method` now defaults to following what Proton offered; passing it still wins.
+
 ## [0.3.0] - 2026-12-06
 
 ### Added
@@ -94,6 +124,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `read_message`, `search_messages`, `send_message`, `calendar`, `contacts`,
   `drive_list` and `drive_download`.
 
+[0.4.0]: https://github.com/Maytrella007/protonlite/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Maytrella007/protonlite/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Maytrella007/protonlite/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/Maytrella007/protonlite/compare/v0.1.2...v0.1.3

@@ -54,10 +54,10 @@ from protonlite import ProtonMail
 # The recommended way is the CLI `protonlite login`, which reads the password
 # with getpass so it never lives in a script. For automation, read it from the
 # environment rather than hard-coding it. Proton usually asks a human to
-# complete a verification page; login raises HumanVerificationRequired with
-# that URL -- open it, then call again passing verification_token (see
-# "Signing in" below). Sign in each account once; every login saves its own
-# session file.
+# complete a verification page; pass verification_prompt= a callable that is
+# handed the challenge and returns once a person has finished it, which keeps
+# the sign-in on one handshake (see "Signing in" below). Sign in each account
+# once; every login saves its own session file.
 ProtonMail.login(
     "you@proton.me",
     password=os.environ["PROTON_PASSWORD"].encode(),
@@ -121,7 +121,17 @@ protonlite send --to friend@example.com --subject "Hi" --body "Hello"
 
 Proton logins from a server almost always trigger a human-verification page (hCaptcha). The
 login flow surfaces that URL so a person can complete it in a browser; `protonlite` never
-solves it and never asks for a password over any channel but your own code. The account
+solves it and never asks for a password over any channel but your own code.
+
+The check is answered on the handshake that asked for it. `verification_prompt=` takes a
+callable that is handed the `HumanVerificationRequired`, shows its `web_url`, and returns
+once the person is done; the token then goes back where it was issued. `verification_token=`
+is the other way in, for a caller returning in a separate run; Proton was measured accepting
+a token on a later handshake, so that path works too, it just costs a second handshake. The
+challenge carries `expires_at`, worth showing to whoever is completing the page: a check
+finished after it raises `VerificationExpired` rather than sending a token Proton has let go
+of. Note the two clocks, which are far apart: that token measured 1799 seconds, while a round
+inside Proton's own widget expired after about ninety. The account
 password is used only to derive keys locally -- it is never stored; the saved session holds
 OAuth-style tokens and the derived key passphrase, nothing more. Two-factor (TOTP) is
 supported.

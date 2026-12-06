@@ -64,6 +64,16 @@ class VerificationRejected(APIError):
     """
 
 
+class VerificationExpired(ProtonError):
+    """Proton's verification window closed before the check came back.
+
+    The challenge carries the moment it stops being good, and one measured here
+    lasted 64 seconds. Presenting a token past it earns an answer about the
+    password or the CAPTCHA that points nowhere near the cause, so the deadline
+    is read before the token is sent.
+    """
+
+
 class MailboxPasswordRequired(ProtonError):
     """The account keeps its login password and its mailbox password apart.
 

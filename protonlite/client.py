@@ -159,7 +159,9 @@ class ProtonMail:
         *,
         session_path: str | os.PathLike[str] | None = DEFAULT_SESSION_PATH,
         verification_token: str = "",
-        verification_method: str = "captcha",
+        verification_method: str = "",
+        verification_prompt: Callable[[Any], str | None] | None = None,
+        verification_rounds: int = 2,
         totp_code: str = "",
         totp_prompt: Callable[[], str] | None = None,
         mailbox_password: bytes = b"",
@@ -172,6 +174,14 @@ class ProtonMail:
         mode, where it is the one that unlocks the keys. A caller that can ask a
         person passes *mailbox_prompt* instead and is asked only if the account
         turns out to be in that mode. In one-password mode both are ignored.
+
+        *verification_prompt* is handed Proton's verification challenge and
+        returns once a person has completed the page, which keeps the token on
+        the handshake that issued it. *verification_token* is the other way in,
+        for a caller coming back in a separate run, which Proton accepts at the
+        cost of a second handshake, so the prompt is the better path wherever
+        there is someone to ask. *verification_method* overrides the
+        token type, which otherwise follows what Proton offered.
         """
         path = Path(session_path) if session_path else None
         # Nothing reaches the disk until the keys have opened with the passphrase
@@ -185,8 +195,16 @@ class ProtonMail:
 
         api = ProtonAPI(on_session_change=persist, **api_kwargs)
         if verification_token:
-            api.set_verification_token(verification_token, verification_method)
-        auth = api.login(username, password, totp_code=totp_code, totp_prompt=totp_prompt)
+            api.set_verification_token(verification_token, verification_method or "captcha")
+        auth = api.login(
+            username,
+            password,
+            totp_code=totp_code,
+            totp_prompt=totp_prompt,
+            verification_prompt=verification_prompt,
+            verification_method=verification_method,
+            verification_rounds=verification_rounds,
+        )
 
         # Two passwords, when the account keeps them apart: the login one opened
         # the session above, and the mailbox one derives the key passphrase below.

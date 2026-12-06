@@ -29,6 +29,7 @@ from .errors import (
     HumanVerificationRequired,
     SessionExpired,
     TwoFactorRequired,
+    VerificationExpired,
     VerificationRejected,
 )
 
@@ -111,6 +112,21 @@ def write_session(session: Session, path: str | os.PathLike[str]) -> None:
 
 def read_session(path: str | os.PathLike[str]) -> Session:
     return Session.from_json(Path(path).read_text())
+
+
+def _offered_method(methods: list[str]) -> str:
+    """The token type header Proton expects, taken from what it offered.
+
+    Proton asks for a CAPTCHA, an email or an SMS and names the ones it will
+    take. Labelling every token "captcha" is wrong for the other two. Only
+    ``captcha`` has been seen here, so what Proton does with a mislabelled token
+    is not known; sending back what it asked for costs nothing either way.
+    """
+    if not methods:
+        return "captcha"
+    if "captcha" in methods:
+        return "captcha"
+    return methods[0]
 
 
 class ProtonAPI:
@@ -307,6 +323,9 @@ class ProtonAPI:
         *,
         totp_code: str = "",
         totp_prompt: Callable[[], str] | None = None,
+        verification_prompt: Callable[[HumanVerificationRequired], str | None] | None = None,
+        verification_method: str = "",
+        verification_rounds: int = 2,
     ) -> dict[str, Any]:
         """Run the SRP handshake. Returns the auth payload (scopes, password mode...).
 
@@ -316,6 +335,14 @@ class ProtonAPI:
         passes *totp_prompt* instead: a function returning the code, called
         once the password has been accepted and answered on that same session.
         A caller with neither gets :class:`TwoFactorRequired`.
+
+        *verification_prompt* is the same arrangement for Proton's verification
+        page: it is handed the :class:`HumanVerificationRequired` and returns
+        once a person has completed it, so the token goes back on the handshake
+        that issued it. Without one the exception is raised and the caller is
+        left to start again, which Proton accepts but which costs a second
+        handshake for nothing. At most
+        *verification_rounds* checks are answered before giving up.
         """
         info = self.post(
             "/auth/v4/info", json_body={"Username": username}, authenticated=False
@@ -327,15 +354,16 @@ class ProtonAPI:
             signed_modulus=info["Modulus"],
             b64_server_ephemeral=info["ServerEphemeral"],
         )
-        auth = self.post(
-            "/auth/v4",
-            json_body={
+        auth = self._authenticate(
+            {
                 "Username": username,
                 "ClientEphemeral": proofs.b64_client_ephemeral,
                 "ClientProof": proofs.b64_client_proof,
                 "SRPSession": info["SRPSession"],
             },
-            authenticated=False,
+            prompt=verification_prompt,
+            method=verification_method,
+            rounds=verification_rounds,
         )
 
         # Authenticating the server too is the point of SRP: a wrong proof here
@@ -357,6 +385,50 @@ class ProtonAPI:
 
         self._session_changed()
         return auth
+
+    def _authenticate(
+        self,
+        body: dict[str, Any],
+        *,
+        prompt: Callable[[HumanVerificationRequired], str | None] | None,
+        method: str,
+        rounds: int,
+    ) -> dict[str, Any]:
+        """POST /auth/v4, answering Proton's verification on this same handshake.
+
+        Settling it here costs one handshake where starting the login again costs
+        two, and it keeps the token where it was issued. Proton was measured on
+        2026-12-06 accepting a token presented on a later handshake, so the
+        restart is not wrong in itself; it is simply a round trip nobody needs,
+        and the loop it used to sit inside had no end.
+        """
+        answered = 0
+        while True:
+            try:
+                return self.post("/auth/v4", json_body=body, authenticated=False)
+            except HumanVerificationRequired as challenge:
+                answered += 1
+                if prompt is None or answered > rounds:
+                    raise
+                self._carry_verification(challenge, prompt, method)
+
+    def _carry_verification(
+        self,
+        challenge: HumanVerificationRequired,
+        prompt: Callable[[HumanVerificationRequired], str | None],
+        method: str,
+    ) -> None:
+        """Wait for a person to complete the check, then carry its token."""
+        token = prompt(challenge) or challenge.token
+        # Read the deadline the challenge came with rather than the one it had
+        # when it arrived: the prompt is where the time goes.
+        deadline = challenge.expires_at
+        if deadline is not None and time.time() >= deadline:
+            raise VerificationExpired(
+                "the verification expired before it came back; run the login again "
+                "for a fresh one and complete it without leaving the page waiting"
+            )
+        self.set_verification_token(token, method or _offered_method(challenge.methods))
 
     def _settle_second_factor(
         self,

@@ -11,6 +11,7 @@ import datetime as _dt
 import getpass
 import json
 import sys
+import time
 from typing import Any
 
 from .client import DEFAULT_SESSION_PATH, SYSTEM_LABELS, ProtonMail
@@ -19,6 +20,7 @@ from .errors import (
     MailboxPasswordRequired,
     ProtonError,
     TwoFactorRequired,
+    VerificationExpired,
     VerificationRejected,
 )
 from .htmltext import render_body
@@ -49,9 +51,23 @@ def _cmd_login(args: argparse.Namespace) -> int:
         print("\nThis account keeps a separate mailbox password, which unlocks its keys.")
         return getpass.getpass("Mailbox password (not shown): ")
 
+    def wait_for_verification(challenge) -> str:
+        # Proton points at a page where a person completes the check. Waiting here
+        # keeps the login on one handshake; coming back in a later run opens a
+        # second one, which Proton takes but nobody needs.
+        print(f"\nProton wants verification before this login ({', '.join(challenge.methods)}).")
+        print(f"Open this and complete it:\n\n  {challenge.web_url}\n")
+        if challenge.expires_at:
+            left = int(challenge.expires_at - time.time())
+            if left > 0:
+                print(f"It expires in about {left}s, so come straight back.\n")
+        input("Press Enter once it is done... ")
+        return challenge.token
+
     # Two things can interrupt a sign-in, and either can come first: Proton's
-    # verification page, and the authenticator code. The code is asked for on
-    # the session that already authenticated, so the token is used only once.
+    # verification page, and the authenticator code. Both are settled on the
+    # session that is already open, so neither costs a second handshake.
+    refused = 0
     while True:
         try:
             client = ProtonMail.login(
@@ -62,6 +78,7 @@ def _cmd_login(args: argparse.Namespace) -> int:
                 totp_code=code,
                 totp_prompt=ask_code if interactive and not code else None,
                 mailbox_prompt=ask_mailbox_password if interactive else None,
+                verification_prompt=wait_for_verification if interactive else None,
             )
             break
         except MailboxPasswordRequired as needed:
@@ -70,26 +87,31 @@ def _cmd_login(args: argparse.Namespace) -> int:
         except TwoFactorRequired as needed:
             print(f"\n{needed}")
             return 1
+        except VerificationExpired as late:
+            print(f"\n{late}")
+            return 1
         except VerificationRejected:
-            if not token:
-                raise
+            # A token given by hand belongs to a handshake that has gone, so drop
+            # it and let a fresh check be settled on this one. Once only: a check
+            # Proton keeps refusing must not send the reader back to the page
+            # without end, which is what the old loop did.
+            refused += 1
             print("\nProton did not accept that verification, or it was already used.")
-            if not interactive:
-                print("Run the login again without --verification-token to get a new link.")
+            if not token or not interactive or refused > 1:
+                print("Run the login again for a fresh link.")
                 return 1
             token = ""
         except HumanVerificationRequired as challenge:
-            # Proton points at a page where a person completes the check, then the
-            # same token is what gets the login through. Interactively we can wait
-            # right here; otherwise print it and let the caller come back with it.
-            print(f"\nProton wants verification before this login ({', '.join(challenge.methods)}).")
+            # Only without a terminal: there is nobody to hold the handshake open,
+            # so the token is printed and the caller comes back with it.
+            print(
+                f"\nProton wants verification before this login "
+                f"({', '.join(challenge.methods)})."
+            )
             print(f"Open this and complete it:\n\n  {challenge.web_url}\n")
-            if not interactive:
-                print("Then run the login again with:")
-                print(f"  --verification-token {challenge.token}")
-                return 1
-            input("Press Enter once it is done... ")
-            token = challenge.token
+            print("Then run the login again with:")
+            print(f"  --verification-token {challenge.token}")
+            return 1
 
     addresses = [a["Email"] for a in client.addresses()]
     print(f"logged in as {username}")
