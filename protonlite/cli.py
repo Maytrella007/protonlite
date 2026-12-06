@@ -16,6 +16,7 @@ from typing import Any
 from .client import DEFAULT_SESSION_PATH, SYSTEM_LABELS, ProtonMail
 from .errors import (
     HumanVerificationRequired,
+    MailboxPasswordRequired,
     ProtonError,
     TwoFactorRequired,
     VerificationRejected,
@@ -41,6 +42,13 @@ def _cmd_login(args: argparse.Namespace) -> int:
         print("\nThis account needs the six-digit code from your authenticator app.")
         return input("Six-digit code: ").strip()
 
+    def ask_mailbox_password() -> str:
+        # Asked only when Proton answers that the account is in two-password mode,
+        # so an ordinary account never sees this. Hidden like the first one, and
+        # never put in an argument, an environment variable or the session file.
+        print("\nThis account keeps a separate mailbox password, which unlocks its keys.")
+        return getpass.getpass("Mailbox password (not shown): ")
+
     # Two things can interrupt a sign-in, and either can come first: Proton's
     # verification page, and the authenticator code. The code is asked for on
     # the session that already authenticated, so the token is used only once.
@@ -53,8 +61,12 @@ def _cmd_login(args: argparse.Namespace) -> int:
                 verification_token=token,
                 totp_code=code,
                 totp_prompt=ask_code if interactive and not code else None,
+                mailbox_prompt=ask_mailbox_password if interactive else None,
             )
             break
+        except MailboxPasswordRequired as needed:
+            print(f"\n{needed}")
+            return 1
         except TwoFactorRequired as needed:
             print(f"\n{needed}")
             return 1

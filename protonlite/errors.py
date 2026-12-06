@@ -62,3 +62,13 @@ class VerificationRejected(APIError):
     A token is good for one login; one that was already used, or never
     completed, is answered with this.
     """
+
+
+class MailboxPasswordRequired(ProtonError):
+    """The account keeps its login password and its mailbox password apart.
+
+    Proton calls that two-password mode and reports it as PasswordMode 2 on the
+    auth payload. The login password opens the session; only the mailbox one
+    derives the passphrase that unlocks the keys, so without it nothing can be
+    decrypted and no session is worth saving.
+    """

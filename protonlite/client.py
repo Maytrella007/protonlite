@@ -20,7 +20,7 @@ from . import (
 from .accounts import Account, AccountStore, default_root
 from .api import _CODE_OK, ProtonAPI, Session, read_session, write_session
 from .crypto import KeyBundle
-from .errors import ProtonError, SessionExpired
+from .errors import MailboxPasswordRequired, ProtonError, SessionExpired
 from .send import SCHEME_CLEAR, SCHEME_INTERNAL, SESSION_KEY_ALGORITHM
 
 # Proton's system labels, by the names a person would use.
@@ -115,6 +115,10 @@ _MAX_EVENT_PAGES = 50
 # window asked for is cut into slices of this size and the answers are merged.
 _MAX_EVENT_WINDOW = 93 * 86400
 
+# Proton's PasswordMode on the auth payload: 1 is one password for both the
+# session and the keys, 2 keeps the mailbox password apart.
+_TWO_PASSWORD_MODE = 2
+
 
 def _window_slices(start: int, end: int) -> list[tuple[int, int]]:
     """Cut [start, end] into pieces the events endpoint accepts, in order.
@@ -158,18 +162,45 @@ class ProtonMail:
         verification_method: str = "captcha",
         totp_code: str = "",
         totp_prompt: Callable[[], str] | None = None,
+        mailbox_password: bytes = b"",
+        mailbox_prompt: Callable[[], str] | None = None,
         **api_kwargs: Any,
     ) -> "ProtonMail":
+        """Sign in and open the keys.
+
+        *mailbox_password* is the second password of an account in two-password
+        mode, where it is the one that unlocks the keys. A caller that can ask a
+        person passes *mailbox_prompt* instead and is asked only if the account
+        turns out to be in that mode. In one-password mode both are ignored.
+        """
         path = Path(session_path) if session_path else None
+        # Nothing reaches the disk until the keys have opened with the passphrase
+        # this login derived. A session saved before that check cannot decrypt
+        # anything, and saving it would also overwrite a session that worked.
+        opened = False
 
         def persist(session: Session) -> None:
-            if path is not None:
+            if path is not None and opened:
                 write_session(session, path)
 
         api = ProtonAPI(on_session_change=persist, **api_kwargs)
         if verification_token:
             api.set_verification_token(verification_token, verification_method)
-        api.login(username, password, totp_code=totp_code, totp_prompt=totp_prompt)
+        auth = api.login(username, password, totp_code=totp_code, totp_prompt=totp_prompt)
+
+        # Two passwords, when the account keeps them apart: the login one opened
+        # the session above, and the mailbox one derives the key passphrase below.
+        two_password = auth.get("PasswordMode") == _TWO_PASSWORD_MODE
+        key_password = password
+        if two_password:
+            if not mailbox_password and mailbox_prompt is not None:
+                mailbox_password = mailbox_prompt().encode()
+            if not mailbox_password:
+                raise MailboxPasswordRequired(
+                    "this account is in two-password mode; its mailbox password "
+                    "is what unlocks the keys and none was given"
+                )
+            key_password = mailbox_password
 
         # One passphrase for every key, derived from the primary user key's salt.
         salts = {s["ID"]: s["KeySalt"] for s in api.get("/core/v4/keys/salts")["KeySalts"]}
@@ -179,13 +210,37 @@ class ProtonMail:
         if not salt:
             raise ProtonError("Proton did not return a salt for the primary key")
         api.session.salted_key_pass = srp.key_passphrase(
-            password, base64.b64decode(salt)
+            key_password, base64.b64decode(salt)
         ).decode("latin-1")
-        persist(api.session)
 
         client = cls(api, session_path=path)
         client._user = user
+        client._open_the_keys(two_password=two_password)
+        opened = True
+        persist(api.session)
         return client
+
+    def _open_the_keys(self, *, two_password: bool) -> None:
+        """Raise unless the derived passphrase really unlocks the user keys.
+
+        Without this a wrong passphrase is noticed only by the first call that
+        decrypts something, which reports "Passphrase was incorrect" from inside
+        the crypto and never says which password was wrong.
+        """
+        bundles = self._user_keys()
+        if not bundles:
+            raise ProtonError("Proton returned no usable key for this account")
+        try:
+            with crypto.unlocked(bundles[0]):
+                pass
+        except ProtonError:
+            raise
+        except Exception as exc:
+            if two_password:
+                raise MailboxPasswordRequired(
+                    "the mailbox password did not unlock this account's keys"
+                ) from exc
+            raise ProtonError(f"the account's keys did not unlock ({exc})") from exc
 
     @classmethod
     def for_account(

@@ -8,9 +8,46 @@ from unittest import mock
 import pytest
 import requests
 
+import pgpy
+from pgpy.constants import (
+    CompressionAlgorithm,
+    HashAlgorithm,
+    KeyFlags,
+    PubKeyAlgorithm,
+    SymmetricKeyAlgorithm,
+)
+
 from protonlite import srp
 
 TOTP_CODE = "123456"
+KEY_SALT = b"k" * 16
+LOGIN_PASSWORD = b"pw"
+
+_PLAIN_KEY: str | None = None
+
+
+def user_key(passphrase: str) -> str:
+    """One armored key, protected with the passphrase a login would derive.
+
+    Proton always answers /core/v4/users with a PrivateKey, so the fake does too:
+    without one, nothing can check that the keys actually open, which is the thing
+    two-password mode gets wrong. Generating the key is slow, so it is made once
+    and re-protected per call.
+    """
+    global _PLAIN_KEY
+    if _PLAIN_KEY is None:
+        key = pgpy.PGPKey.new(PubKeyAlgorithm.RSAEncryptOrSign, 2048)
+        key.add_uid(
+            pgpy.PGPUID.new("Test", email="me@proton.me"),
+            usage={KeyFlags.Sign, KeyFlags.EncryptCommunications},
+            hashes=[HashAlgorithm.SHA256],
+            ciphers=[SymmetricKeyAlgorithm.AES256],
+            compression=[CompressionAlgorithm.Uncompressed],
+        )
+        _PLAIN_KEY = str(key)
+    copy, _ = pgpy.PGPKey.from_blob(_PLAIN_KEY)
+    copy.protect(passphrase, SymmetricKeyAlgorithm.AES256, HashAlgorithm.SHA256)
+    return str(copy)
 
 
 class _Response:
@@ -44,6 +81,10 @@ class FakeProton:
         self.spent: set[str] = set(spent)
         self.accepted: list[str] = []
         self.totp_code = TOTP_CODE
+        #: What Proton reports on the auth payload: 2 keeps the mailbox password apart.
+        self.password_mode = 1
+        #: The password the account's keys are really protected with.
+        self.key_password = LOGIN_PASSWORD
 
     def _issue(self) -> str:
         self.issued += 1
@@ -86,6 +127,7 @@ class FakeProton:
             return _Response(200, {
                 "Code": 1000, "UID": "uid", "AccessToken": "access",
                 "RefreshToken": "refresh", "2FA": {"Enabled": 1},
+                "PasswordMode": self.password_mode,
                 "ServerProof": base64.b64encode(b"sp").decode(),
             })
         if (method, path) == ("POST", "/auth/v4/2fa"):
@@ -97,10 +139,13 @@ class FakeProton:
         if (method, path) == ("DELETE", "/auth/v4"):
             return _Response(200, {"Code": 1000})
         if path == "/core/v4/keys/salts":
-            salt = base64.b64encode(b"k" * 16).decode()
+            salt = base64.b64encode(KEY_SALT).decode()
             return _Response(200, {"Code": 1000, "KeySalts": [{"ID": "k1", "KeySalt": salt}]})
         if path == "/core/v4/users":
-            return _Response(200, {"Code": 1000, "User": {"Keys": [{"ID": "k1", "Primary": 1}]}})
+            passphrase = srp.key_passphrase(self.key_password, KEY_SALT).decode("latin-1")
+            return _Response(200, {"Code": 1000, "User": {"Keys": [
+                {"ID": "k1", "Primary": 1, "Active": 1, "PrivateKey": user_key(passphrase)},
+            ]}})
         if path == "/core/v4/addresses":
             return _Response(200, {"Code": 1000, "Addresses": [{"ID": "a1", "Email": "me@proton.me"}]})
         raise AssertionError(f"unscripted request {method} {path}")
