@@ -11,7 +11,8 @@ import datetime as dt
 import unittest
 from zoneinfo import ZoneInfo
 
-from protonlite.client import ProtonMail
+from protonlite.client import ProtonMail, _window_slices
+from protonlite.errors import APIError
 
 UTC = dt.timezone.utc
 CAL = "CAL1"
@@ -67,6 +68,10 @@ class FakeAPI:
         assert path == f"/calendar/v1/{CAL}/events", path
         params = dict(params or {})
         self.calls.append(params)
+        if "Type" in params and params["End"] - params["Start"] > 93 * 86400:
+            # What the live API answers, measured on 2026-12-06: a query naming a
+            # Type may not span more than 93 days.
+            raise APIError(400, 2000, "Time window is too big")
         if "Type" not in params:
             oldest = sorted(self.events, key=lambda e: e["StartTime"])[:100]
             return {"Events": oldest, "More": 0}
@@ -113,6 +118,41 @@ class RequestShape(unittest.TestCase):
         for p in api.calls:
             self.assertEqual(p["Start"], ts(2026, 6, 1))
             self.assertEqual(p["End"], ts(2026, 6, 30))
+
+
+class WideWindow(unittest.TestCase):
+    """A window wider than the server's cap, which used to raise instead of answer."""
+
+    def test_a_window_that_fits_is_asked_for_whole(self):
+        self.assertEqual(_window_slices(0, 93 * 86400), [(0, 93 * 86400)])
+
+    def test_a_wider_window_is_cut_into_pieces_that_cover_it_with_no_gap(self):
+        start, end = ts(2015, 1, 1), ts(2015, 12, 31)
+        pieces = _window_slices(start, end)
+        self.assertGreater(len(pieces), 1)
+        for lo, hi in pieces:
+            self.assertLessEqual(hi - lo, 93 * 86400)
+        self.assertEqual(pieces[0][0], start)
+        self.assertEqual(pieces[-1][1], end)
+        for (_, hi), (lo, _) in zip(pieces, pieces[1:]):
+            self.assertEqual(hi, lo)
+
+    def test_a_year_is_listed_instead_of_raising(self):
+        evs = [
+            raw_event(f"y{i:03d}", ts(2015, 1, 1) + i * 86400 + 10 * 3600, title="filler")
+            for i in range(128)
+        ]
+        pm, api = client_for(evs)
+        got = window(pm, ts(2015, 1, 1), ts(2015, 12, 31), limit=500)
+        self.assertEqual(len(got), 128)
+        for p in api.calls:
+            self.assertLessEqual(p["End"] - p["Start"], 93 * 86400)
+
+    def test_an_event_a_slice_boundary_falls_on_is_listed_once(self):
+        edge = ts(2015, 1, 1) + 93 * 86400
+        pm, _ = client_for([raw_event("edge", edge, title="on the seam")])
+        got = window(pm, ts(2015, 1, 1), ts(2015, 12, 31), limit=500)
+        self.assertEqual([e.id for e in got], ["edge"])
 
 
 class Windowing(unittest.TestCase):

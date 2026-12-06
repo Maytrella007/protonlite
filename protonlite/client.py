@@ -108,6 +108,30 @@ class Message(MessageSummary):
 _EVENT_TYPES = (0, 1, 2, 3)
 _MAX_EVENT_PAGES = 50
 
+# A query that names a Type may not span more than this. Measured against the live
+# API on 2026-12-06: 93 days is accepted and 94 answers HTTP 400 code 2000, "Time
+# window is too big", at any point in time (2015, today and 2027 all give the same
+# edge). A query with no Type is not capped at all, up to the 4000 days tried. The
+# window asked for is cut into slices of this size and the answers are merged.
+_MAX_EVENT_WINDOW = 93 * 86400
+
+
+def _window_slices(start: int, end: int) -> list[tuple[int, int]]:
+    """Cut [start, end] into pieces the events endpoint accepts, in order.
+
+    The pieces overlap by nothing: an event is found by whichever piece its own
+    window reaches, and the caller merges by ID. A window that already fits is
+    returned whole, so the common case makes the same single request as before.
+    """
+    if end - start <= _MAX_EVENT_WINDOW:
+        return [(start, end)]
+    slices = []
+    edge = start
+    while edge < end:
+        slices.append((edge, min(edge + _MAX_EVENT_WINDOW, end)))
+        edge += _MAX_EVENT_WINDOW
+    return slices
+
 
 class ProtonMail:
     """A logged-in mailbox."""
@@ -483,23 +507,24 @@ class ProtonMail:
         """
         bundle = self._calendar_keyring(calendar_id)
         raw: dict[str, dict[str, Any]] = {}
-        for event_type in _EVENT_TYPES:
-            for page in range(_MAX_EVENT_PAGES):
-                payload = self.api.get(
-                    f"/calendar/v1/{calendar_id}/events",
-                    params={
-                        "Start": start,
-                        "End": end,
-                        "Timezone": timezone,
-                        "PageSize": 100,
-                        "Type": event_type,
-                        "Page": page,
-                    },
-                )
-                for item in payload.get("Events", []):
-                    raw.setdefault(item.get("ID", ""), item)
-                if not payload.get("More"):
-                    break
+        for slice_start, slice_end in _window_slices(start, end):
+            for event_type in _EVENT_TYPES:
+                for page in range(_MAX_EVENT_PAGES):
+                    payload = self.api.get(
+                        f"/calendar/v1/{calendar_id}/events",
+                        params={
+                            "Start": slice_start,
+                            "End": slice_end,
+                            "Timezone": timezone,
+                            "PageSize": 100,
+                            "Type": event_type,
+                            "Page": page,
+                        },
+                    )
+                    for item in payload.get("Events", []):
+                        raw.setdefault(item.get("ID", ""), item)
+                    if not payload.get("More"):
+                        break
         events = [_calendar.decrypt_event(item, bundle) for item in raw.values()]
         return _calendar.expand_events(events, start, end)[: max(limit, 1)]
 
