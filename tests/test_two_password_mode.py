@@ -122,3 +122,50 @@ def test_the_second_factor_still_comes_before_the_mailbox_password(make_server, 
     )
 
     assert order == ["code", "mailbox"]
+
+
+def test_a_refused_mailbox_password_does_not_leave_a_session_open_at_proton(
+    make_server, tmp_path
+):
+    """The sign-in already authenticated, so the half-open session is thrown away.
+
+    Leaving it would list a device on the account that can decrypt nothing, which is
+    why the second-factor paths abandon theirs.
+    """
+    server = two_password(make_server())
+
+    with pytest.raises(MailboxPasswordRequired):
+        signed_in(server, tmp_path / "session.json", mailbox_password=b"not-the-one")
+
+    assert server.log[-1] == ("DELETE", "/auth/v4")
+
+
+def test_no_mailbox_password_also_closes_the_session_it_opened(make_server, tmp_path):
+    server = two_password(make_server())
+
+    with pytest.raises(MailboxPasswordRequired):
+        signed_in(server, tmp_path / "session.json")
+
+    assert server.log[-1] == ("DELETE", "/auth/v4")
+
+
+def test_a_session_saved_by_a_two_password_login_reopens_and_decrypts(
+    make_server, tmp_path
+):
+    """What a caller does on the next run: open the saved session, not sign in again.
+
+    The passphrase is what the session carries, so reopening must reach the keys
+    without either password being available any more.
+    """
+    server = two_password(make_server())
+    path = tmp_path / "session.json"
+    first = signed_in(server, path, mailbox_password=MAILBOX)
+    wanted = first.api.session.salted_key_pass
+
+    again = ProtonMail.from_session(session_path=path)
+
+    assert again.api.session.salted_key_pass == wanted
+    from protonlite import crypto
+
+    with crypto.unlocked(again._user_keys()[0]):
+        pass

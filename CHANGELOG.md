@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Two-password mode.** `ProtonMail.login` reads the `PasswordMode` Proton reports and, for
+  an account whose mailbox password differs from its login password, takes that password
+  through the new `mailbox_password` argument or a `mailbox_prompt` callable; the CLI asks
+  for it in a hidden prompt. Previously the mode was ignored: the login reported success and
+  saved a session whose keys never opened, and the first call that decrypted anything failed
+  with `Passphrase was incorrect` from inside the crypto.
+- `MailboxPasswordRequired`, raised when such an account offers no mailbox password or one
+  that does not unlock its keys.
+
+### Changed
+- A login now unlocks the account's primary key before the session reaches the disk, so a
+  login that cannot open the keys writes no session file and leaves an earlier working one
+  untouched. It also closes the half-open session at Proton instead of leaving it listed as
+  a signed-in device.
+- `list_events` cuts a window wider than 93 days into slices and merges the answers. Proton
+  caps a query that names a `Type` at 93 days and answers HTTP 400 code 2000 beyond it, so
+  asking for more than a quarter used to raise.
+
 ## [0.2.0] - 2026-12-04
 
 ### Changed

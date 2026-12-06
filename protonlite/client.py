@@ -190,32 +190,40 @@ class ProtonMail:
 
         # Two passwords, when the account keeps them apart: the login one opened
         # the session above, and the mailbox one derives the key passphrase below.
-        two_password = auth.get("PasswordMode") == _TWO_PASSWORD_MODE
-        key_password = password
-        if two_password:
-            if not mailbox_password and mailbox_prompt is not None:
-                mailbox_password = mailbox_prompt().encode()
-            if not mailbox_password:
-                raise MailboxPasswordRequired(
-                    "this account is in two-password mode; its mailbox password "
-                    "is what unlocks the keys and none was given"
-                )
-            key_password = mailbox_password
+        # Everything from here can fail on a session Proton has already opened, so
+        # each way out throws it away. A session left behind shows on the account as
+        # a signed-in device that can do nothing, the same reason the second factor
+        # abandons its own.
+        try:
+            two_password = auth.get("PasswordMode") == _TWO_PASSWORD_MODE
+            key_password = password
+            if two_password:
+                if not mailbox_password and mailbox_prompt is not None:
+                    mailbox_password = mailbox_prompt().encode()
+                if not mailbox_password:
+                    raise MailboxPasswordRequired(
+                        "this account is in two-password mode; its mailbox password "
+                        "is what unlocks the keys and none was given"
+                    )
+                key_password = mailbox_password
 
-        # One passphrase for every key, derived from the primary user key's salt.
-        salts = {s["ID"]: s["KeySalt"] for s in api.get("/core/v4/keys/salts")["KeySalts"]}
-        user = api.get("/core/v4/users")["User"]
-        primary = _primary_key(user.get("Keys", []))
-        salt = salts.get(primary["ID"])
-        if not salt:
-            raise ProtonError("Proton did not return a salt for the primary key")
-        api.session.salted_key_pass = srp.key_passphrase(
-            key_password, base64.b64decode(salt)
-        ).decode("latin-1")
+            # One passphrase for every key, derived from the primary user key's salt.
+            salts = {s["ID"]: s["KeySalt"] for s in api.get("/core/v4/keys/salts")["KeySalts"]}
+            user = api.get("/core/v4/users")["User"]
+            primary = _primary_key(user.get("Keys", []))
+            salt = salts.get(primary["ID"])
+            if not salt:
+                raise ProtonError("Proton did not return a salt for the primary key")
+            api.session.salted_key_pass = srp.key_passphrase(
+                key_password, base64.b64decode(salt)
+            ).decode("latin-1")
 
-        client = cls(api, session_path=path)
-        client._user = user
-        client._open_the_keys(two_password=two_password)
+            client = cls(api, session_path=path)
+            client._user = user
+            client._open_the_keys(two_password=two_password)
+        except BaseException:
+            api._abandon_partial_session()
+            raise
         opened = True
         persist(api.session)
         return client

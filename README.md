@@ -126,6 +126,15 @@ password is used only to derive keys locally -- it is never stored; the saved se
 OAuth-style tokens and the derived key passphrase, nothing more. Two-factor (TOTP) is
 supported.
 
+Proton's **two-password mode**, where signing in and decrypting use different passwords, is
+supported as well. `ProtonMail.login` reads the mode Proton reports and asks for the mailbox
+password only when the account is in it: pass `mailbox_password=b"..."`, or `mailbox_prompt=`
+a callable that returns it, which the CLI wires to a hidden prompt. That password derives the
+key passphrase and is not stored either. A login that cannot unlock the keys raises
+`MailboxPasswordRequired`, writes no session file, leaves an earlier working one untouched,
+and closes the half-open session at Proton rather than leaving it listed as a signed-in
+device.
+
 ## MCP server
 
 The **MCP server** built on this library lives in its own package and repo,
