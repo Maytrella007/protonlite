@@ -10,6 +10,7 @@ from typing import Any, Callable, Iterable
 
 from . import (
     calendar as _calendar,
+    keychain as _keychain,
     contacts as _contacts,
     crypto,
     drive as _drive,
@@ -42,6 +43,62 @@ SYSTEM_LABELS = {
 DEFAULT_SESSION_PATH = Path(
     os.environ.get("PROTONLITE_SESSION") or default_root() / "session.json"
 )
+
+
+def default_storage() -> str:
+    """The storage the plain library callers get by saying nothing.
+
+    The plain-file session is the library default: the Keychain is a macOS-only
+    medium, and a caller that wants it says so (or goes through the CLI, which
+    does by default on macOS).
+    """
+    return "file"
+
+
+def _resolve_storage(storage: "str | None") -> str:
+    if storage is None or storage == "auto":
+        return default_storage()
+    if storage == "keychain":
+        if not _keychain.keychain_available():
+            raise _keychain.KeychainError(
+                "the macOS Keychain is only available on macOS; use the file session instead"
+            )
+        return "keychain"
+    if storage == "file":
+        return "file"
+    raise ValueError(f"unknown storage {storage!r}; expected 'keychain' or 'file'")
+
+
+def _save_session(
+    session: Session,
+    *,
+    storage: str,
+    path: "Path | None",
+    keychain_runner: Any = None,
+) -> None:
+    if storage == "keychain":
+        _keychain.save(session, runner=keychain_runner)
+    elif path is not None:
+        write_session(session, path)
+
+
+def _read_session(
+    storage: str,
+    *,
+    path: "Path | None",
+    keychain_runner: Any = None,
+) -> "tuple[Session, str]":
+    """Read the session back, Keychain first, plain file as the fallback."""
+    if storage == "keychain":
+        try:
+            session = _keychain.read(runner=keychain_runner)
+        except Exception:
+            session = None
+        if session is not None and session.authenticated:
+            return session, "keychain"
+    if path is None or not path.exists():
+        raise SessionExpired(f"no session at {path}; run the login first")
+    return read_session(path), "file"
 
 
 @dataclass
@@ -140,9 +197,18 @@ def _window_slices(start: int, end: int) -> list[tuple[int, int]]:
 class ProtonMail:
     """A logged-in mailbox."""
 
-    def __init__(self, api: ProtonAPI, *, session_path: str | os.PathLike[str] | None = None) -> None:
+    def __init__(
+        self,
+        api: ProtonAPI,
+        *,
+        session_path: str | os.PathLike[str] | None = None,
+        session_storage: str = "file",
+        keychain_runner: Any = None,
+    ) -> None:
         self.api = api
         self.session_path = Path(session_path) if session_path else None
+        self.session_storage = session_storage
+        self.keychain_runner = keychain_runner
         self._user: dict[str, Any] | None = None
         self._addresses: list[dict[str, Any]] | None = None
         self._user_bundles: list[KeyBundle] | None = None
@@ -166,6 +232,8 @@ class ProtonMail:
         totp_prompt: Callable[[], str] | None = None,
         mailbox_password: bytes = b"",
         mailbox_prompt: Callable[[], str] | None = None,
+        storage: str | None = None,
+        keychain_runner: Any = None,
         **api_kwargs: Any,
     ) -> "ProtonMail":
         """Sign in and open the keys.
@@ -182,16 +250,23 @@ class ProtonMail:
         cost of a second handshake, so the prompt is the better path wherever
         there is someone to ask. *verification_method* overrides the
         token type, which otherwise follows what Proton offered.
+
+        *storage* is where the session goes: "keychain" (macOS), "file" or
+        None for the default file. Whatever the login derives is persisted only
+        after the keys open. *keychain_runner* is the injectable Keychain runner;
+        tests pass their own so no real Keychain entry is ever read or written.
         """
         path = Path(session_path) if session_path else None
-        # Nothing reaches the disk until the keys have opened with the passphrase
-        # this login derived. A session saved before that check cannot decrypt
-        # anything, and saving it would also overwrite a session that worked.
+        resolved = _resolve_storage(storage)
+        # Nothing reaches the disk -- or the Keychain -- until the keys have
+        # opened with the passphrase this login derived. A session saved before
+        # that check cannot decrypt anything, and saving it would also overwrite
+        # a session that worked.
         opened = False
 
         def persist(session: Session) -> None:
-            if path is not None and opened:
-                write_session(session, path)
+            if opened and session.authenticated:
+                _save_session(session, storage=resolved, path=path, keychain_runner=keychain_runner)
 
         api = ProtonAPI(on_session_change=persist, **api_kwargs)
         if verification_token:
@@ -236,7 +311,7 @@ class ProtonMail:
                 key_password, base64.b64decode(salt)
             ).decode("latin-1")
 
-            client = cls(api, session_path=path)
+            client = cls(api, session_path=path, session_storage=resolved, keychain_runner=keychain_runner)
             client._user = user
             client._open_the_keys(two_password=two_password)
         except BaseException:
@@ -278,25 +353,43 @@ class ProtonMail:
     ) -> "ProtonMail":
         """Open the mailbox of one signed-in account, named or unambiguous."""
         account = AccountStore(root).resolve(selector)
-        return cls.from_session(session_path=account.path, **api_kwargs)
+        # Per-account sessions live in the account store's files; the Keychain
+        # holds one session, so it is not consulted here.
+        return cls.from_session(session_path=account.path, storage="file", **api_kwargs)
 
     @classmethod
     def from_session(
         cls,
         *,
         session_path: str | os.PathLike[str] = DEFAULT_SESSION_PATH,
+        storage: str | None = None,
+        keychain_runner: Any = None,
         **api_kwargs: Any,
     ) -> "ProtonMail":
-        path = Path(session_path)
-        if not path.exists():
-            raise SessionExpired(f"no session at {path}; run the login first")
-        session = read_session(path)
+        """Open a saved session, Keychain first and the plain file as fallback.
+
+        *storage* is where the session goes: "keychain" (macOS) or "file",
+        with the plain file the default for plain library callers. A session
+        that does not authenticate on one medium falls through to the other,
+        so a stale Keychain entry can never hide a good file. *keychain_runner*
+        is the injectable Keychain runner.
+        """
+        resolved = _resolve_storage(storage)
+        path = Path(session_path) if session_path else None
+        session, source = _read_session(resolved, path=path, keychain_runner=keychain_runner)
 
         def persist(updated: Session) -> None:
-            write_session(updated, path)
+            if updated.authenticated:
+                _save_session(updated, storage=source, path=path, keychain_runner=keychain_runner)
 
         api = ProtonAPI(session=session, on_session_change=persist, **api_kwargs)
-        return cls(api, session_path=path)
+        return cls(api, session_path=path, session_storage=source, keychain_runner=keychain_runner)
+
+    def logout(self) -> None:
+        """Revoke the session at Proton and delete it from the local storage."""
+        self.api.logout()
+        if self.session_storage == "keychain":
+            _keychain.delete(runner=self.keychain_runner)
 
     # -- keys -------------------------------------------------------------
 

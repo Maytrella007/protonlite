@@ -136,6 +136,19 @@ password is used only to derive keys locally -- it is never stored; the saved se
 OAuth-style tokens and the derived key passphrase, nothing more. Two-factor (TOTP) is
 supported.
 
+## Where the session is stored
+
+On macOS, `protonlite login` saves the session to the macOS Keychain (service
+`protonlite`) rather than a file; `--file` forces the plain-file session, as
+does passing `--session <path>`. The keychain entry holds the same fields the
+file holds -- uid, tokens, username and the salted key passphrase -- and never
+the account password. `list` / `read` /
+`send` read the session back transparently (Keychain first, the plain file as
+fallback), and `protonlite logout` revokes the session at Proton and deletes the
+Keychain entry. `ProtonMail.login(..., storage="keychain")` /
+`ProtonMail.from_session(..., storage="keychain")` choose the same medium from
+Python; the default is the plain file.
+
 Proton's **two-password mode**, where signing in and decrypting use different passwords, is
 supported as well. `ProtonMail.login` reads the mode Proton reports and asks for the mailbox
 password only when the account is in it: pass `mailbox_password=b"..."`, or `mailbox_prompt=`
@@ -153,7 +166,7 @@ releases on its own. Sign in once with this CLI, then run it:
 
 ```bash
 pip install protonlite-mcp                     # brings this library along
-protonlite login --user you@proton.me          # one-time; saves a session file
+protonlite login --user you@proton.me          # one-time; saves a session (Keychain on macOS)
 PROTONLITE_SESSION=~/you@proton.me.json protonlite-mcp
 ```
 

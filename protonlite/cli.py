@@ -14,6 +14,7 @@ import sys
 import time
 from typing import Any
 
+from . import keychain as _keychain
 from .client import DEFAULT_SESSION_PATH, SYSTEM_LABELS, ProtonMail
 from .errors import (
     HumanVerificationRequired,
@@ -24,6 +25,22 @@ from .errors import (
     VerificationRejected,
 )
 from .htmltext import render_body
+
+
+def _session_path(args: argparse.Namespace) -> str:
+    return args.session or str(DEFAULT_SESSION_PATH)
+
+
+def _storage(args: argparse.Namespace) -> str:
+    """Where this invocation reads or writes the session.
+
+    The Keychain is the default on macOS -- the one medium with no file to
+    leak -- and the plain file otherwise. An explicit --session or --file
+    chooses the file.
+    """
+    if getattr(args, "session", None) or getattr(args, "file", False):
+        return "file"
+    return "keychain" if _keychain.keychain_available() else "file"
 
 
 def _stamp(epoch: int) -> str:
@@ -73,7 +90,8 @@ def _cmd_login(args: argparse.Namespace) -> int:
             client = ProtonMail.login(
                 username,
                 password.encode(),
-                session_path=args.session,
+                session_path=_session_path(args),
+                storage=_storage(args),
                 verification_token=token,
                 totp_code=code,
                 totp_prompt=ask_code if interactive and not code else None,
@@ -116,19 +134,27 @@ def _cmd_login(args: argparse.Namespace) -> int:
     addresses = [a["Email"] for a in client.addresses()]
     print(f"logged in as {username}")
     print(f"addresses: {', '.join(addresses)}")
-    print(f"session saved to {args.session} (0600)")
+    if client.session_storage == "keychain":
+        print("session saved to the macOS Keychain (service protonlite)")
+    else:
+        print(f"session saved to {_session_path(args)} (0600)")
     return 0
 
 
 def _cmd_logout(args: argparse.Namespace) -> int:
-    client = ProtonMail.from_session(session_path=args.session)
-    client.api.logout()
-    print("session revoked on Proton's side and cleared locally")
+    client = ProtonMail.from_session(
+        session_path=_session_path(args), storage=_storage(args)
+    )
+    client.logout()
+    if client.session_storage == "keychain":
+        print("session revoked on Proton's side and cleared from the macOS Keychain")
+    else:
+        print("session revoked on Proton's side and cleared locally")
     return 0
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    client = ProtonMail.from_session(session_path=args.session)
+    client = ProtonMail.from_session(session_path=_session_path(args), storage=_storage(args))
     messages = client.list_messages(
         label=args.label, unread_only=args.unread, limit=args.limit
     )
@@ -147,7 +173,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_read(args: argparse.Namespace) -> int:
-    client = ProtonMail.from_session(session_path=args.session)
+    client = ProtonMail.from_session(session_path=_session_path(args), storage=_storage(args))
     message = client.read_message(args.id)
     if args.mark_read:
         client.mark_read([message.id])
@@ -167,7 +193,7 @@ def _cmd_read(args: argparse.Namespace) -> int:
 
 
 def _cmd_send(args: argparse.Namespace) -> int:
-    client = ProtonMail.from_session(session_path=args.session)
+    client = ProtonMail.from_session(session_path=_session_path(args), storage=_storage(args))
     body = args.body if args.body is not None else sys.stdin.read()
     rendered, mime_type = render_body(body, args.format)
     sent = client.send(
@@ -276,8 +302,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--session",
-        default=str(DEFAULT_SESSION_PATH),
-        help=f"where the session file lives (default: {DEFAULT_SESSION_PATH})",
+        default=None,
+        help=(
+            "where the session file lives (default: $PROTONLITE_SESSION or "
+            f"{DEFAULT_SESSION_PATH}); an explicit path always forces the file"
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -293,9 +322,19 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="six-digit code from your authenticator app, if the account has one",
     )
+    login.add_argument(
+        "--file",
+        action="store_true",
+        help="force the plain-file session instead of the macOS Keychain (an explicit --session chooses the file too)",
+    )
     login.set_defaults(func=_cmd_login)
 
     logout = sub.add_parser("logout", help="revoke the saved session")
+    logout.add_argument(
+        "--file",
+        action="store_true",
+        help="force the plain-file session instead of the macOS Keychain (an explicit --session chooses the file too)",
+    )
     logout.set_defaults(func=_cmd_logout)
 
     listing = sub.add_parser("list", help="list messages in a folder")
