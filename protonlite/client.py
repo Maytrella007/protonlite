@@ -56,11 +56,15 @@ def default_storage() -> str:
     return "file"
 
 
-def _resolve_storage(storage: "str | None") -> str:
+def _resolve_storage(storage: "str | None", *, keychain_runner: Any = None) -> str:
     if storage is None or storage == "auto":
         return default_storage()
     if storage == "keychain":
-        if not _keychain.keychain_available():
+        # An explicitly injected runner is the deliberate bypass of the platform
+        # gate: tests drive the Keychain path through it on any host. A caller
+        # that supplies no runner still gets the gate -- the platform stays
+        # authoritative, so an accidental empty kwarg never skips the check.
+        if keychain_runner is None and not _keychain.keychain_available():
             raise _keychain.KeychainError(
                 "the macOS Keychain is only available on macOS; use the file session instead"
             )
@@ -273,7 +277,7 @@ class ProtonMail:
         tests pass their own so no real Keychain entry is ever read or written.
         """
         path = Path(session_path) if session_path else None
-        resolved = _resolve_storage(storage)
+        resolved = _resolve_storage(storage, keychain_runner=keychain_runner)
         # Nothing reaches the disk -- or the Keychain -- until the keys have
         # opened with the passphrase this login derived. A session saved before
         # that check cannot decrypt anything, and saving it would also overwrite
@@ -391,7 +395,7 @@ class ProtonMail:
         one medium can never stand in for the other. *keychain_runner* is the
         injectable Keychain runner.
         """
-        resolved = _resolve_storage(storage)
+        resolved = _resolve_storage(storage, keychain_runner=keychain_runner)
         path = Path(session_path) if session_path else None
         session, source = _read_session(resolved, path=path, keychain_runner=keychain_runner)
 

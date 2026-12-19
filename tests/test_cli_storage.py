@@ -19,19 +19,17 @@ def _args(**overrides) -> argparse.Namespace:
     return argparse.Namespace(**base)
 
 
-def test_file_is_the_default_even_where_the_keychain_exists(monkeypatch):
-    # Simulate macOS so the old "Keychain is the macOS default" cannot pass.
-    monkeypatch.setattr("protonlite.keychain.keychain_available", lambda: True)
+def test_file_is_the_default_even_where_the_keychain_exists():
+    # cli._storage decides by flags alone; the platform gate lives in the
+    # client's storage resolution, which the injected-runner tests cover.
     assert cli._storage(_args()) == "file"
 
 
-def test_keychain_is_opt_in(monkeypatch):
-    monkeypatch.setattr("protonlite.keychain.keychain_available", lambda: True)
+def test_keychain_is_opt_in():
     assert cli._storage(_args(keychain=True)) == "keychain"
 
 
-def test_session_and_file_force_the_file(monkeypatch):
-    monkeypatch.setattr("protonlite.keychain.keychain_available", lambda: True)
+def test_session_and_file_force_the_file():
     assert cli._storage(_args(session="x.json")) == "file"
     assert cli._storage(_args(file=True)) == "file"
     # An explicit file wins even if --keychain was also passed.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 
 import pytest
 
@@ -11,15 +12,6 @@ from protonlite import keychain as kc
 from protonlite.api import Session
 from protonlite.client import ProtonMail
 from protonlite.errors import SessionExpired
-
-
-@pytest.fixture(autouse=True)
-def _keychain_exists_on_this_host(monkeypatch):
-    """The Keychain is macOS-only in production, but this suite drives it through
-    the injectable runner, so the host platform must not decide the outcome: CI
-    runs on Linux, and without this the storage tests could not run there at all.
-    """
-    monkeypatch.setattr(kc, "keychain_available", lambda: True)
 
 
 def _is_printable_ascii(value: str) -> bool:
@@ -107,11 +99,25 @@ def test_read_returns_none_when_the_entry_is_absent():
 
 
 def test_keychain_storage_refuses_on_a_host_without_one(monkeypatch):
-    # The autouse fixture above forces availability for the suite; this pins the
-    # production gate back down: a non-macOS host asks for an error, not a crash.
-    monkeypatch.setattr(kc, "keychain_available", lambda: False)
+    # The platform stays authoritative for real callers: with no injected runner
+    # a non-macOS host asks for an error, and an empty (accidental) runner is
+    # not a bypass -- only an explicitly supplied runner selects the Keychain.
+    monkeypatch.setattr(sys, "platform", "linux")
     with pytest.raises(kc.KeychainError):
-        ProtonMail.from_session(storage="keychain", keychain_runner=FakeKeychain())
+        ProtonMail.from_session(storage="keychain", keychain_runner=None)
+
+
+def test_an_injected_runner_selects_the_keychain_path_on_any_host(
+    monkeypatch, make_server, tmp_path
+):
+    # Without any monkeypatching of keychain_available: the explicitly injected
+    # runner is the deliberate bypass, so the Keychain path runs on a
+    # non-macOS host exactly as a real caller's tests would exercise it.
+    monkeypatch.setattr(sys, "platform", "linux")
+    fake = FakeKeychain()
+    client = _sign_in(make_server, tmp_path, fake)
+    assert client.session_storage == "keychain"
+    assert (kc.SERVICE, kc.ACCOUNT) in fake.store
 
 
 def test_save_refuses_an_empty_session():
