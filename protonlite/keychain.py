@@ -10,6 +10,7 @@ never touch the real keychain. ``default_runner`` calls the real CLI.
 
 from __future__ import annotations
 
+import base64
 import subprocess
 import sys
 from typing import Any, Callable
@@ -20,13 +21,17 @@ from .errors import ProtonError
 SERVICE = "protonlite"
 ACCOUNT = "default"
 
-#: Returns (returncode, stdout). Injectable for tests.
-Runner = Callable[[list[str]], "tuple[int, str]"]
+#: Runs the ``security`` CLI and returns ``(returncode, stdout)``. *args* are
+#: the arguments that follow ``security``; *stdin* is optional text fed to the
+#: process, used by ``-i`` so a secret value is never placed in the command line
+#: (argv). Injectable for tests.
+Runner = Callable[[list[str], "str | None"], "tuple[int, str]"]
 
 
-def default_runner(args: list[str]) -> tuple[int, str]:
+def default_runner(args: list[str], stdin: "str | None" = None) -> tuple[int, str]:
     proc = subprocess.run(
         ["security", *args],
+        input=stdin,
         capture_output=True,
         text=True,
         check=False,
@@ -43,15 +48,23 @@ class KeychainError(ProtonError):
 
 
 def save(session: Session, *, runner: Runner | None = None) -> None:
-    """Write the session to the Keychain, replacing any previous entry."""
+    """Write the session to the Keychain, replacing any previous entry.
+
+    The payload is base64-encoded first. ``security find-generic-password -w``
+    answers with hex for any stored value that is not pure printable ASCII, and
+    the session JSON is indented (it carries newlines), so a raw value would
+    come back hex-encoded and fail to parse; base64 is printable, so it reads
+    back verbatim. The command is fed over ``security -i``'s stdin rather than
+    argv, so the tokens and the key passphrase are not visible to other local
+    users via ``ps`` while the entry is written -- which matters because saving
+    happens on every token refresh, not just at login.
+    """
     if not session.authenticated:
         raise KeychainError("refusing to save an empty session")
     runner = runner or default_runner
-    code, _ = runner([
-        "add-generic-password", "-U",
-        "-s", SERVICE, "-a", ACCOUNT,
-        "-w", session.to_json(),
-    ])
+    payload = base64.b64encode(session.to_json().encode("utf-8")).decode("ascii")
+    command = f"add-generic-password -U -s {SERVICE} -a {ACCOUNT} -w {payload}\n"
+    code, _ = runner(["-i"], command)
     if code != 0:
         raise KeychainError(
             f"the macOS Keychain refused the session (security exited {code})"
@@ -62,7 +75,9 @@ def read(*, runner: Runner | None = None) -> Session | None:
     """Read the session back, or return None when the entry is absent."""
     runner = runner or default_runner
     try:
-        code, out = runner(["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"])
+        code, out = runner(
+            ["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"], None
+        )
     except Exception as exc:
         raise KeychainError(f"the macOS Keychain is unavailable ({exc})") from exc
     if code != 0:
@@ -70,14 +85,20 @@ def read(*, runner: Runner | None = None) -> Session | None:
     out = out.strip()
     if not out:
         return None
-    return Session.from_json(out)
+    try:
+        raw = base64.b64decode(out, validate=True).decode("utf-8")
+    except Exception as exc:
+        raise KeychainError(
+            "the Keychain entry is not a valid stored session; log in again"
+        ) from exc
+    return Session.from_json(raw)
 
 
 def delete(*, runner: Runner | None = None) -> bool:
     """Delete the session entry. Returns True when the entry was there."""
     runner = runner or default_runner
     try:
-        code, _ = runner(["delete-generic-password", "-s", SERVICE, "-a", ACCOUNT])
+        code, _ = runner(["delete-generic-password", "-s", SERVICE, "-a", ACCOUNT], None)
     except Exception as exc:
         raise KeychainError(f"the macOS Keychain is unavailable ({exc})") from exc
     return code == 0

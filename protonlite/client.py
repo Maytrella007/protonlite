@@ -48,9 +48,10 @@ DEFAULT_SESSION_PATH = Path(
 def default_storage() -> str:
     """The storage the plain library callers get by saying nothing.
 
-    The plain-file session is the library default: the Keychain is a macOS-only
-    medium, and a caller that wants it says so (or goes through the CLI, which
-    does by default on macOS).
+    The plain-file session is the default everywhere: the Keychain is a
+    macOS-only medium that a caller opts into (``storage="keychain"``, or
+    ``--keychain`` on the CLI), so the documented login-then-read flow works the
+    same on macOS and Linux.
     """
     return "file"
 
@@ -76,8 +77,17 @@ def _save_session(
     path: "Path | None",
     keychain_runner: Any = None,
 ) -> None:
+    """Persist *session* to the chosen medium, clearing it when it is empty.
+
+    An empty session is never written to the Keychain -- there it is what
+    deletes the entry -- but on the plain file it is written, which is how a
+    logout clears the stored uid, tokens and key passphrase.
+    """
     if storage == "keychain":
-        _keychain.save(session, runner=keychain_runner)
+        if session.authenticated:
+            _keychain.save(session, runner=keychain_runner)
+        else:
+            _keychain.delete(runner=keychain_runner)
     elif path is not None:
         write_session(session, path)
 
@@ -88,14 +98,20 @@ def _read_session(
     path: "Path | None",
     keychain_runner: Any = None,
 ) -> "tuple[Session, str]":
-    """Read the session back, Keychain first, plain file as the fallback."""
+    """Read the session from the one medium this invocation chose.
+
+    There is no silent fallback between media: the medium is read on its own, so
+    a stale entry in one can never stand in for the other and send a command as
+    the wrong account. A caller that wants a specific medium asks for it.
+    """
     if storage == "keychain":
-        try:
-            session = _keychain.read(runner=keychain_runner)
-        except Exception:
-            session = None
-        if session is not None and session.authenticated:
-            return session, "keychain"
+        session = _keychain.read(runner=keychain_runner)
+        if session is None or not session.authenticated:
+            raise SessionExpired(
+                "no session in the macOS Keychain; run the login first "
+                "(protonlite login --keychain saves it there)"
+            )
+        return session, "keychain"
     if path is None or not path.exists():
         raise SessionExpired(f"no session at {path}; run the login first")
     return read_session(path), "file"
@@ -366,30 +382,45 @@ class ProtonMail:
         keychain_runner: Any = None,
         **api_kwargs: Any,
     ) -> "ProtonMail":
-        """Open a saved session, Keychain first and the plain file as fallback.
+        """Open a saved session from the chosen medium -- the plain file or
+        the macOS Keychain.
 
         *storage* is where the session goes: "keychain" (macOS) or "file",
-        with the plain file the default for plain library callers. A session
-        that does not authenticate on one medium falls through to the other,
-        so a stale Keychain entry can never hide a good file. *keychain_runner*
-        is the injectable Keychain runner.
+        with the plain file the default for plain library callers. The chosen
+        medium is read on its own with no silent fallback, so a stale entry in
+        one medium can never stand in for the other. *keychain_runner* is the
+        injectable Keychain runner.
         """
         resolved = _resolve_storage(storage)
         path = Path(session_path) if session_path else None
         session, source = _read_session(resolved, path=path, keychain_runner=keychain_runner)
 
         def persist(updated: Session) -> None:
-            if updated.authenticated:
-                _save_session(updated, storage=source, path=path, keychain_runner=keychain_runner)
+            # Unconditional, including the empty session a logout sets: writing
+            # it is what clears the file, and on the Keychain it deletes the
+            # entry (see _save_session). Guarding on authenticated would leave a
+            # logged-out session's uid, tokens and key passphrase on disk.
+            _save_session(updated, storage=source, path=path, keychain_runner=keychain_runner)
 
         api = ProtonAPI(session=session, on_session_change=persist, **api_kwargs)
         return cls(api, session_path=path, session_storage=source, keychain_runner=keychain_runner)
 
     def logout(self) -> None:
         """Revoke the session at Proton and delete it from the local storage."""
-        self.api.logout()
-        if self.session_storage == "keychain":
-            _keychain.delete(runner=self.keychain_runner)
+        try:
+            self.api.logout()
+        finally:
+            # Local cleanup runs even when the server-side revoke raises -- an
+            # already-expired session answers 401 before the entry is touched --
+            # because the point of logout is that the session is gone locally.
+            # An empty session clears the medium: it deletes the Keychain entry
+            # and overwrites the file with an empty session.
+            _save_session(
+                Session(),
+                storage=self.session_storage,
+                path=self.session_path,
+                keychain_runner=self.keychain_runner,
+            )
 
     # -- keys -------------------------------------------------------------
 
