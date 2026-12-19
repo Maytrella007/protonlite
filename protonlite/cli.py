@@ -26,6 +26,41 @@ from .errors import (
 from .htmltext import render_body
 
 
+def _session_path(args: argparse.Namespace) -> str:
+    return args.session or str(DEFAULT_SESSION_PATH)
+
+
+def _storage(args: argparse.Namespace) -> str:
+    """Where this invocation reads or writes the session.
+
+    The plain file is the default. The macOS Keychain is opt-in: pass
+    --keychain. An explicit --session or --file always chooses the file, so the
+    documented login-then-read flow behaves the same on macOS and Linux.
+    """
+    if getattr(args, "session", None) or getattr(args, "file", False):
+        return "file"
+    if getattr(args, "keychain", False):
+        return "keychain"
+    return "file"
+
+
+def _add_storage_flags(p: argparse.ArgumentParser) -> None:
+    """The --file / --keychain pair, so every session command picks a medium."""
+    p.add_argument(
+        "--file",
+        action="store_true",
+        help=(
+            "use the plain-file session (the default); an explicit --session "
+            "chooses the file too"
+        ),
+    )
+    p.add_argument(
+        "--keychain",
+        action="store_true",
+        help="use the macOS Keychain session instead of the file",
+    )
+
+
 def _stamp(epoch: int) -> str:
     return _dt.datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M")
 
@@ -73,7 +108,8 @@ def _cmd_login(args: argparse.Namespace) -> int:
             client = ProtonMail.login(
                 username,
                 password.encode(),
-                session_path=args.session,
+                session_path=_session_path(args),
+                storage=_storage(args),
                 verification_token=token,
                 totp_code=code,
                 totp_prompt=ask_code if interactive and not code else None,
@@ -116,19 +152,27 @@ def _cmd_login(args: argparse.Namespace) -> int:
     addresses = [a["Email"] for a in client.addresses()]
     print(f"logged in as {username}")
     print(f"addresses: {', '.join(addresses)}")
-    print(f"session saved to {args.session} (0600)")
+    if client.session_storage == "keychain":
+        print("session saved to the macOS Keychain (service protonlite)")
+    else:
+        print(f"session saved to {_session_path(args)} (0600)")
     return 0
 
 
 def _cmd_logout(args: argparse.Namespace) -> int:
-    client = ProtonMail.from_session(session_path=args.session)
-    client.api.logout()
-    print("session revoked on Proton's side and cleared locally")
+    client = ProtonMail.from_session(
+        session_path=_session_path(args), storage=_storage(args)
+    )
+    client.logout()
+    if client.session_storage == "keychain":
+        print("session revoked on Proton's side and cleared from the macOS Keychain")
+    else:
+        print("session revoked on Proton's side and cleared locally")
     return 0
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    client = ProtonMail.from_session(session_path=args.session)
+    client = ProtonMail.from_session(session_path=_session_path(args), storage=_storage(args))
     messages = client.list_messages(
         label=args.label, unread_only=args.unread, limit=args.limit
     )
@@ -147,7 +191,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_read(args: argparse.Namespace) -> int:
-    client = ProtonMail.from_session(session_path=args.session)
+    client = ProtonMail.from_session(session_path=_session_path(args), storage=_storage(args))
     message = client.read_message(args.id)
     if args.mark_read:
         client.mark_read([message.id])
@@ -167,7 +211,7 @@ def _cmd_read(args: argparse.Namespace) -> int:
 
 
 def _cmd_send(args: argparse.Namespace) -> int:
-    client = ProtonMail.from_session(session_path=args.session)
+    client = ProtonMail.from_session(session_path=_session_path(args), storage=_storage(args))
     body = args.body if args.body is not None else sys.stdin.read()
     rendered, mime_type = render_body(body, args.format)
     sent = client.send(
@@ -276,8 +320,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--session",
-        default=str(DEFAULT_SESSION_PATH),
-        help=f"where the session file lives (default: {DEFAULT_SESSION_PATH})",
+        default=None,
+        help=(
+            "where the session file lives (default: $PROTONLITE_SESSION or "
+            f"{DEFAULT_SESSION_PATH}); an explicit path always forces the file"
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -293,9 +340,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="six-digit code from your authenticator app, if the account has one",
     )
+    _add_storage_flags(login)
     login.set_defaults(func=_cmd_login)
 
     logout = sub.add_parser("logout", help="revoke the saved session")
+    _add_storage_flags(logout)
     logout.set_defaults(func=_cmd_logout)
 
     listing = sub.add_parser("list", help="list messages in a folder")
@@ -303,17 +352,20 @@ def build_parser() -> argparse.ArgumentParser:
     listing.add_argument("--unread", action="store_true", help="only unread messages")
     listing.add_argument("--limit", type=int, default=20)
     listing.add_argument("--json", action="store_true")
+    _add_storage_flags(listing)
     listing.set_defaults(func=_cmd_list)
 
     unread = sub.add_parser("unread", help="shorthand for: list --unread")
     unread.add_argument("--limit", type=int, default=20)
     unread.add_argument("--json", action="store_true")
+    _add_storage_flags(unread)
     unread.set_defaults(func=_cmd_list, label="inbox", unread=True)
 
     read = sub.add_parser("read", help="read one message by id")
     read.add_argument("id")
     read.add_argument("--mark-read", action="store_true")
     read.add_argument("--json", action="store_true")
+    _add_storage_flags(read)
     read.set_defaults(func=_cmd_read)
 
     send = sub.add_parser("send", help="send a message")
@@ -328,6 +380,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="auto: plain text rendered to HTML (default); html: body is HTML; text: plain",
     )
     send.add_argument("--sender", help="which of your addresses to send from")
+    _add_storage_flags(send)
     send.set_defaults(func=_cmd_send)
 
     mcp_server = sub.add_parser(

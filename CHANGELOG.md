@@ -4,6 +4,25 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **macOS Keychain session storage, opt-in.** `protonlite login --keychain` --
+  and `--keychain` on `logout`, `list`, `read` and `send`, or `storage="keychain"`
+  from Python -- keeps the session in the macOS Keychain (service `protonlite`)
+  instead of a file. The entry holds the same fields the file holds: uid, tokens,
+  username and the salted key passphrase, never the account password. The plain
+  file remains the default on every platform, so the login-then-read flow behaves
+  the same on macOS and Linux.
+- The Keychain payload is base64-encoded and written through `security -i` on
+  stdin, so it survives the round trip and never appears in the command line
+  while it is saved -- which happens on every token refresh, not just at login.
+- Each command reads the single medium it was given and does not fall back to the
+  other, so a stale entry in one medium cannot stand in for the other and send a
+  command as the wrong account. `protonlite logout` clears the chosen medium even
+  when the server-side revoke fails, deleting the Keychain entry or overwriting
+  the file with an empty session.
+
 ## [0.4.0] - 2026-12-06
 
 ### Fixed
@@ -124,6 +143,7 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `read_message`, `search_messages`, `send_message`, `calendar`, `contacts`,
   `drive_list` and `drive_download`.
 
+[Unreleased]: https://github.com/Maytrella007/protonlite/compare/v0.4.0...HEAD
 [0.4.0]: https://github.com/Maytrella007/protonlite/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Maytrella007/protonlite/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Maytrella007/protonlite/compare/v0.1.3...v0.2.0
