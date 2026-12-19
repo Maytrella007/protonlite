@@ -127,6 +127,42 @@ def test_delete_reports_whether_an_entry_was_there():
     assert kc.read(runner=fake) is None
 
 
+def test_delete_raises_on_a_failure_that_is_not_absence():
+    # 44 is the `security` CLI's "item not found"; every other nonzero code is
+    # a real failure (permissions, a locked or unavailable keychain) and must
+    # not read as "the entry was not there".
+    def always(code):
+        def runner(args, stdin=None):
+            return code, ""
+
+        return runner
+
+    for code in (1, 52):
+        with pytest.raises(kc.KeychainError):
+            kc.delete(runner=always(code))
+    assert kc.delete(runner=always(44)) is False
+
+
+def test_logout_raises_when_the_keychain_refuses_the_deletion(make_server, tmp_path):
+    # A deletion failure must not be swallowed into a "cleared locally" claim:
+    # logout surfaces the error and the entry is left in place.
+    fake = FakeKeychain()
+    client = _sign_in(make_server, tmp_path, fake)
+
+    def refusing(args, stdin=None):
+        if args and args[0] == "delete-generic-password":
+            return 52, ""
+        return fake(args, stdin)
+
+    # The client's runner is the injected one; swap in the refusing wrapper
+    # so the deletion answer comes from it, as a real injection would.
+    client.keychain_runner = refusing
+
+    with pytest.raises(kc.KeychainError):
+        client.logout()
+    assert (kc.SERVICE, kc.ACCOUNT) in fake.store
+
+
 def test_save_raises_when_the_keychain_refuses():
     def refused(args, stdin=None):
         return 1, ""

@@ -21,6 +21,10 @@ from .errors import ProtonError
 SERVICE = "protonlite"
 ACCOUNT = "default"
 
+#: The ``security`` CLI's exit code when the item asked for is not in the
+#: keychain -- the only nonzero code that means "there was nothing to delete".
+_NOT_FOUND = 44
+
 #: Runs the ``security`` CLI and returns ``(returncode, stdout)``. *args* are
 #: the arguments that follow ``security``; *stdin* is optional text fed to the
 #: process, used by ``-i`` so a secret value is never placed in the command line
@@ -95,10 +99,22 @@ def read(*, runner: Runner | None = None) -> Session | None:
 
 
 def delete(*, runner: Runner | None = None) -> bool:
-    """Delete the session entry. Returns True when the entry was there."""
+    """Delete the session entry. Returns True when the entry was there.
+
+    An absent entry (exit code 44) returns False. Every other nonzero code --
+    a permissions failure, a locked keychain, an unavailable login keychain --
+    is a failure, not an absence, and raises, so a caller never reads a failed
+    clear as a successful one.
+    """
     runner = runner or default_runner
     try:
         code, _ = runner(["delete-generic-password", "-s", SERVICE, "-a", ACCOUNT], None)
     except Exception as exc:
         raise KeychainError(f"the macOS Keychain is unavailable ({exc})") from exc
-    return code == 0
+    if code == 0:
+        return True
+    if code == _NOT_FOUND:
+        return False
+    raise KeychainError(
+        f"the macOS Keychain refused the deletion (security exited {code})"
+    )
