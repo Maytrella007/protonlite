@@ -138,16 +138,26 @@ supported.
 
 ## Where the session is stored
 
-On macOS, `protonlite login` saves the session to the macOS Keychain (service
-`protonlite`) rather than a file; `--file` forces the plain-file session, as
-does passing `--session <path>`. The keychain entry holds the same fields the
-file holds -- uid, tokens, username and the salted key passphrase -- and never
-the account password. `list` / `read` /
-`send` read the session back transparently (Keychain first, the plain file as
-fallback), and `protonlite logout` revokes the session at Proton and deletes the
-Keychain entry. `ProtonMail.login(..., storage="keychain")` /
-`ProtonMail.from_session(..., storage="keychain")` choose the same medium from
-Python; the default is the plain file.
+By default the session is a plain file -- `$PROTONLITE_SESSION`, else
+`~/.config/protonlite/session.json` -- written 0600. On macOS you can opt in to
+the macOS Keychain (service `protonlite`) instead, which keeps the session out
+of a file altogether: pass `--keychain` to `login`, `logout`, `list`, `read` or
+`send`, or `storage="keychain"` from Python. The Keychain entry holds the same
+fields the file holds -- uid, tokens, username and the salted key passphrase --
+and never the account password. It is stored base64-encoded and written through
+`security -i` on stdin, so the session and its tokens never appear in the
+command line while it is saved (which happens on every token refresh, not just
+at login).
+
+Each command reads the one medium you choose and does not silently fall back to
+the other, so a stale entry in one can never stand in for the other and send a
+command as the wrong account. `protonlite logout` revokes the session at Proton
+and clears the chosen medium -- deleting the Keychain entry, or overwriting the
+file with an empty session -- even if the server-side revoke fails. The plain
+file is the default everywhere, so the documented login-then-read flow behaves
+the same on macOS and Linux; `ProtonMail.login(..., storage="keychain")` /
+`ProtonMail.from_session(..., storage="keychain")` choose the Keychain from
+Python when you want it.
 
 Proton's **two-password mode**, where signing in and decrypting use different passwords, is
 supported as well. `ProtonMail.login` reads the mode Proton reports and asks for the mailbox
@@ -166,7 +176,7 @@ releases on its own. Sign in once with this CLI, then run it:
 
 ```bash
 pip install protonlite-mcp                     # brings this library along
-protonlite login --user you@proton.me          # one-time; saves a session (Keychain on macOS)
+protonlite login --user you@proton.me          # one-time; saves a session file
 PROTONLITE_SESSION=~/you@proton.me.json protonlite-mcp
 ```
 

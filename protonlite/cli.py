@@ -14,7 +14,6 @@ import sys
 import time
 from typing import Any
 
-from . import keychain as _keychain
 from .client import DEFAULT_SESSION_PATH, SYSTEM_LABELS, ProtonMail
 from .errors import (
     HumanVerificationRequired,
@@ -34,13 +33,32 @@ def _session_path(args: argparse.Namespace) -> str:
 def _storage(args: argparse.Namespace) -> str:
     """Where this invocation reads or writes the session.
 
-    The Keychain is the default on macOS -- the one medium with no file to
-    leak -- and the plain file otherwise. An explicit --session or --file
-    chooses the file.
+    The plain file is the default. The macOS Keychain is opt-in: pass
+    --keychain. An explicit --session or --file always chooses the file, so the
+    documented login-then-read flow behaves the same on macOS and Linux.
     """
     if getattr(args, "session", None) or getattr(args, "file", False):
         return "file"
-    return "keychain" if _keychain.keychain_available() else "file"
+    if getattr(args, "keychain", False):
+        return "keychain"
+    return "file"
+
+
+def _add_storage_flags(p: argparse.ArgumentParser) -> None:
+    """The --file / --keychain pair, so every session command picks a medium."""
+    p.add_argument(
+        "--file",
+        action="store_true",
+        help=(
+            "use the plain-file session (the default); an explicit --session "
+            "chooses the file too"
+        ),
+    )
+    p.add_argument(
+        "--keychain",
+        action="store_true",
+        help="use the macOS Keychain session instead of the file",
+    )
 
 
 def _stamp(epoch: int) -> str:
@@ -322,19 +340,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="",
         help="six-digit code from your authenticator app, if the account has one",
     )
-    login.add_argument(
-        "--file",
-        action="store_true",
-        help="force the plain-file session instead of the macOS Keychain (an explicit --session chooses the file too)",
-    )
+    _add_storage_flags(login)
     login.set_defaults(func=_cmd_login)
 
     logout = sub.add_parser("logout", help="revoke the saved session")
-    logout.add_argument(
-        "--file",
-        action="store_true",
-        help="force the plain-file session instead of the macOS Keychain (an explicit --session chooses the file too)",
-    )
+    _add_storage_flags(logout)
     logout.set_defaults(func=_cmd_logout)
 
     listing = sub.add_parser("list", help="list messages in a folder")
@@ -342,17 +352,20 @@ def build_parser() -> argparse.ArgumentParser:
     listing.add_argument("--unread", action="store_true", help="only unread messages")
     listing.add_argument("--limit", type=int, default=20)
     listing.add_argument("--json", action="store_true")
+    _add_storage_flags(listing)
     listing.set_defaults(func=_cmd_list)
 
     unread = sub.add_parser("unread", help="shorthand for: list --unread")
     unread.add_argument("--limit", type=int, default=20)
     unread.add_argument("--json", action="store_true")
+    _add_storage_flags(unread)
     unread.set_defaults(func=_cmd_list, label="inbox", unread=True)
 
     read = sub.add_parser("read", help="read one message by id")
     read.add_argument("id")
     read.add_argument("--mark-read", action="store_true")
     read.add_argument("--json", action="store_true")
+    _add_storage_flags(read)
     read.set_defaults(func=_cmd_read)
 
     send = sub.add_parser("send", help="send a message")
@@ -367,6 +380,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="auto: plain text rendered to HTML (default); html: body is HTML; text: plain",
     )
     send.add_argument("--sender", help="which of your addresses to send from")
+    _add_storage_flags(send)
     send.set_defaults(func=_cmd_send)
 
     mcp_server = sub.add_parser(
