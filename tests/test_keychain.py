@@ -13,6 +13,15 @@ from protonlite.client import ProtonMail
 from protonlite.errors import SessionExpired
 
 
+@pytest.fixture(autouse=True)
+def _keychain_exists_on_this_host(monkeypatch):
+    """The Keychain is macOS-only in production, but this suite drives it through
+    the injectable runner, so the host platform must not decide the outcome: CI
+    runs on Linux, and without this the storage tests could not run there at all.
+    """
+    monkeypatch.setattr(kc, "keychain_available", lambda: True)
+
+
 def _is_printable_ascii(value: str) -> bool:
     """True when every byte of *value* is printable ASCII (0x20-0x7e)."""
     return all(0x20 <= byte <= 0x7E for byte in value.encode("utf-8"))
@@ -95,6 +104,14 @@ def test_save_then_read_roundtrips_the_session():
 
 def test_read_returns_none_when_the_entry_is_absent():
     assert kc.read(runner=FakeKeychain()) is None
+
+
+def test_keychain_storage_refuses_on_a_host_without_one(monkeypatch):
+    # The autouse fixture above forces availability for the suite; this pins the
+    # production gate back down: a non-macOS host asks for an error, not a crash.
+    monkeypatch.setattr(kc, "keychain_available", lambda: False)
+    with pytest.raises(kc.KeychainError):
+        ProtonMail.from_session(storage="keychain", keychain_runner=FakeKeychain())
 
 
 def test_save_refuses_an_empty_session():
