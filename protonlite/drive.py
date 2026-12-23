@@ -9,7 +9,7 @@ ContentKeyPacket -- the content session key wrapped to the file's node key -- an
 its bytes are stored as encrypted blocks on a CDN, each a bare data packet under
 that one session key.
 
-This reads only. Names and file bytes may come from things other people shared
+Names and file bytes may come from things other people shared
 into the drive, so a caller treats them as untrusted, like a mail body.
 
 Mirrors the read chain of Proton's own MIT Go client (ProtonMail/go-proton-api:
@@ -27,6 +27,7 @@ import warnings
 import secrets
 import string
 import requests
+from urllib.parse import urlsplit
 
 from . import calendar as _calendar, crypto, send as _send, srp as _srp
 from .api import _CODE_OK
@@ -46,8 +47,22 @@ _BLOCK_PAGE = 50
 _BLOCK_SIZE = 4 * 1024 * 1024  # Proton's default block size
 
 
+def _block_url(url: str) -> str:
+    if not isinstance(url, str) or "\\" in url or any(ch.isspace() for ch in url):
+        raise ProtonError("Unexpected storage origin.")
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise ProtonError("Unexpected storage origin.") from exc
+    if (parsed.scheme != "https" or parsed.username is not None or port not in (443, None)
+            or not (parsed.hostname or "").endswith((".proton.me", ".protonmail.ch", ".protonusercontent.com"))):
+        raise ProtonError("Unexpected storage origin.")
+    return url
+
+
 class DriveReader:
-    """A read-only view of one account's Proton Drive, resolved by path."""
+    """A path-based view of one account's Proton Drive, resolved by path."""
 
     def __init__(self, client) -> None:
         self.client = client
@@ -176,9 +191,22 @@ class DriveReader:
         }
         return self.api.post(f"/drive/shares/{share_id}/folders", json_body=req)["Folder"]["ID"]
 
-    def trash(self, path: str) -> str:
+    @staticmethod
+    def _check_file(child, expected_link, expected_revision):
+        if expected_link and expected_revision == "DIRECTORY":
+            if child["Type"] != LINK_FOLDER or child["LinkID"] != expected_link:
+                raise ProtonError("Drive folder changed.")
+            return
+        if expected_link or expected_revision:
+            revision = ((child.get("FileProperties") or {}).get("ActiveRevision") or {}).get("ID")
+            if (not expected_link or not expected_revision or child.get("Type") != LINK_FILE
+                    or child.get("LinkID") != expected_link or revision != expected_revision):
+                raise ProtonError("Drive file changed. Review it again.")
+
+    def trash(self, path: str, *, expected_link="", expected_revision="") -> str:
         """Move a file or folder to Drive's trash (recoverable). Returns its name."""
         share_id, parent_link, _node, child = self._resolve_parent_child(path)
+        self._check_file(child, expected_link, expected_revision)
         payload = self.api.post(
             f"/drive/shares/{share_id}/folders/{parent_link['LinkID']}/trash_multiple",
             json_body={"LinkIDs": [child["LinkID"]]},
@@ -208,10 +236,22 @@ class DriveReader:
             warnings.simplefilter("ignore")
             return str(pgpy.PGPMessage.from_blob(new_key_packet + data_packet))
 
-    def move(self, src_path: str, dest_folder_path: str) -> str:
+    def delete_child(self, path, *, expected_link, expected_revision):
+        """Permanently delete only the reviewed child, including its contents for a folder."""
+        from ._records import identifier, batch_success
+        share, parent, _, child = self._resolve_parent_child(path)
+        self._check_file(child, identifier(expected_link), identifier(expected_revision))
+        result = self.api.post(f"/drive/shares/{identifier(share)}/folders/{identifier(parent['LinkID'])}/delete_multiple",
+                               json_body={"LinkIDs":[expected_link]}, accept_multiple=True)
+        batch_success(result, 1)
+
+    def move(self, src_path: str, dest_folder_path: str, *, new_name="", expected_link="", expected_revision="") -> str:
         share_id, _src_parent, src_parent_node, child = self._resolve_parent_child(src_path)
-        name = src_path.strip("/").split("/")[-1]
+        self._check_file(child, expected_link, expected_revision)
+        name = new_name or src_path.strip("/").split("/")[-1]
         _sid2, dest_link, dest_node = self._resolve(dest_folder_path)
+        if _sid2 != share_id:
+            raise ProtonError("Cannot move across shares.")
         if dest_link["Type"] != LINK_FOLDER:
             raise ProtonError(f"{dest_folder_path!r} is not a folder")
         addr, email = self._address()
@@ -230,9 +270,10 @@ class DriveReader:
         )
         return child["LinkID"]
 
-    def rename(self, path: str, new_name: str) -> str:
+    def rename(self, path: str, new_name: str, *, expected_link="", expected_revision="") -> str:
         """Rename a file or folder in place (same parent)."""
         share_id, parent_link, parent_node, child = self._resolve_parent_child(path)
+        self._check_file(child, expected_link, expected_revision)
         addr, email = self._address()
         parent_hash_key = self._hash_key(parent_link, parent_node)
         req = {
@@ -337,13 +378,15 @@ class DriveReader:
 
         block_tokens: list[dict] = []
         for info, upload_link in zip(block_infos, links):
-            resp = requests.post(
-                upload_link["BareURL"],
-                files={"Block": ("blob", encrypted_blocks[info["Index"] - 1], "application/octet-stream")},
-                headers={"pm-storage-token": upload_link["Token"]},
-                timeout=300,
-            )
-            if resp.status_code >= 400:
+            with requests.Session() as transport:
+                transport.trust_env = False
+                resp = transport.post(
+                    _block_url(upload_link["BareURL"]), allow_redirects=False,
+                    files={"Block": ("blob", encrypted_blocks[info["Index"] - 1], "application/octet-stream")},
+                    headers={"pm-storage-token": upload_link["Token"]},
+                    timeout=300,
+                )
+            if resp.status_code >= 300:
                 raise ProtonError(f"block {info['Index']} upload failed (HTTP {resp.status_code})")
             block_tokens.append({"Index": info["Index"], "Token": upload_link["Token"]})
 
@@ -400,13 +443,15 @@ class DriveReader:
                     "name": crypto.decrypt_text(child["Name"], [node], textual=True),
                     "type": "folder" if child["Type"] == LINK_FOLDER else "file",
                     "size": int(child.get("Size", 0) or 0),
+                    "link_id": child["LinkID"],
+                    "revision_id": ((child.get("FileProperties") or {}).get("ActiveRevision") or {}).get("ID"),
                     "mime": child.get("MIMEType", ""),
                 }
             )
         entries.sort(key=lambda e: (e["type"] != "folder", e["name"].lower()))
         return entries
 
-    def download(self, path: str, *, size_limit: int = 0) -> tuple[str, str, bytes]:
+    def download(self, path: str, *, size_limit: int = 0, expected_revision: str = "") -> tuple[str, str, bytes]:
         """Download and decrypt a file. Returns (name, mime, bytes)."""
         share_id, link, node = self._resolve(path)
         if link["Type"] != LINK_FILE:
@@ -418,6 +463,8 @@ class DriveReader:
         props = link["FileProperties"]
         content_key = base64.b64decode(props["ContentKeyPacket"])
         revision_id = props["ActiveRevision"]["ID"]
+        if expected_revision and revision_id != expected_revision:
+            raise ProtonError("File revision changed.")
         name = path.strip("/").split("/")[-1] or link["LinkID"]
 
         data = bytearray()
@@ -434,10 +481,25 @@ class DriveReader:
             if not blocks:
                 break
             for block in blocks:
-                encrypted = requests.get(
-                    block["BareURL"], headers={"pm-storage-token": block["Token"]}, timeout=120
-                ).content
-                data += crypto.decrypt_attachment(content_key, encrypted, [node])
+                if block["Index"] != from_index:
+                    raise ProtonError("Incomplete Drive block sequence.")
+                from_index += 1
+                with requests.Session() as transport:
+                    transport.trust_env = False
+                    with transport.get(_block_url(block["BareURL"]), allow_redirects=False,
+                                       headers={"pm-storage-token": block["Token"]},
+                                       timeout=30, stream=True) as response:
+                        if response.status_code != 200:
+                            raise ProtonError("Drive block unavailable.")
+                        encrypted = bytearray()
+                        for chunk in response.iter_content(65536):
+                            if len(encrypted) + len(chunk) > _BLOCK_SIZE + 65536:
+                                raise ProtonError("Drive block too large.")
+                            encrypted.extend(chunk)
+                part = crypto.decrypt_attachment(content_key, bytes(encrypted), [node])
+                if size_limit and len(data) + len(part) > size_limit:
+                    raise ProtonError("Download exceeds size limit.")
+                data.extend(part)
             if len(blocks) < _BLOCK_PAGE:
                 break
             from_index = blocks[-1]["Index"] + 1
