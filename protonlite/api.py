@@ -129,6 +129,25 @@ def _offered_method(methods: list[str]) -> str:
     return methods[0]
 
 
+def retry_after_seconds(value):
+    """Parse Retry-After delta seconds or an HTTP date. Never shorten a long wait."""
+    from email.utils import parsedate_to_datetime
+    from math import ceil
+    import re
+
+    if value is None:
+        return 5
+    try:
+        if re.fullmatch(r"[0-9]+", value.strip()):
+            return int(value)
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is not None:
+            return max(0, ceil(date.timestamp() - time.time()))
+    except (AttributeError, OverflowError, TypeError, ValueError, OSError):
+        pass
+    return None
+
+
 class ProtonAPI:
     """A thin, synchronous Proton API client."""
 
@@ -182,34 +201,41 @@ class ProtonAPI:
         *,
         json_body: Any = None,
         params: dict[str, Any] | None = None,
+        contact_import: bool = False,
         authenticated: bool = True,
         accept_multiple: bool = False,
         _retry: bool = True,
     ) -> dict[str, Any]:
+        timeout = self.timeout
+        if (contact_import and method == "POST" and path == "/contacts/v4/contacts"
+                and accept_multiple and isinstance(json_body, dict) and json_body.get("Overwrite") == 0):
+            _retry = False
+            timeout = (min(10, self.timeout), 45)
         headers = self._auth_headers() if authenticated else {}
         response = self._http.request(
             method,
             f"{self.host}{path}",
+            allow_redirects=False,
             json=json_body,
             params=params,
             headers=headers,
-            timeout=self.timeout,
+            timeout=timeout,
         )
 
+        if 300 <= response.status_code < 400:
+            raise APIError(response.status_code, None, "Unexpected redirect.")
+
         if response.status_code == 429:
-            delay = int(response.headers.get("Retry-After", "5"))
-            if _retry and delay <= 30:
+            delay = retry_after_seconds(response.headers.get("Retry-After"))
+            # Let the importer schedule inventory retries outside a request.
+            inventory = path.startswith("/contacts/v4/contacts") and not path.endswith("/emails")
+            if _retry and method == "GET" and not inventory and delay is not None and delay <= 30:
                 time.sleep(delay)
                 return self.request(
-                    method,
-                    path,
-                    json_body=json_body,
-                    params=params,
-                    authenticated=authenticated,
-                    accept_multiple=accept_multiple,
-                    _retry=False,
+                    method, path, json_body=json_body, params=params,
+                    authenticated=authenticated, accept_multiple=accept_multiple, _retry=False,
                 )
-            raise APIError(429, None, f"rate limited; retry in {delay}s")
+            raise APIError(429, None, "Rate limited", retry_after=delay)
 
         try:
             payload = response.json()

@@ -11,6 +11,7 @@ from .client import Contact, Message, MessageSummary, ProtonMail
 from .errors import (
     APIError,
     AuthError,
+    ContactCreateError,
     HumanVerificationRequired,
     ProtonError,
     SessionExpired,
@@ -26,6 +27,7 @@ __all__ = [
     "Contact",
     "APIError",
     "AuthError",
+    "ContactCreateError",
     "HumanVerificationRequired",
     "ProtonError",
     "SessionExpired",
