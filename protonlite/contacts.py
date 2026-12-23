@@ -196,41 +196,6 @@ def read_contact(raw: dict, user_bundles, *, strict=False) -> Contact:
     return contact
 
 
-def merged_vcard(raw, user_keys):
-    """Read signed and legacy cards without imposing the writer's layout."""
-    import hashlib
-    from .cardedit import Card
-
-    parts = []
-    uids = set()
-    for row in raw["Cards"]:
-        kind = row["Type"]
-        data = row["Data"]
-        if kind in (_CARD_ENCRYPTED, _CARD_ENCRYPTED_SIGNED):
-            data = crypto.decrypt_text(data, user_keys(), textual=True)
-        elif kind not in (0, 2):
-            raise ProtonError("Unknown contact card type.")
-        card = Card(data, "VCARD")
-        if sum(bool(line) for line in card.lines) != len(card.keys) + 2:
-            raise ProtonError("Nested contact data is unsupported.")
-        uids.update(filter(None, card.values("UID")))
-        parts.append(card)
-    if not parts or len(uids) > 1:
-        raise ProtonError("Missing cards or conflicting contact UIDs.")
-    # Auto-saved contacts can lack a UID. Keep it stable without exposing the API ID.
-    uid = next(iter(uids), None) or "proton-" + hashlib.sha256(raw["ID"].encode()).hexdigest()
-    result = Card("BEGIN:VCARD\r\nEND:VCARD", "VCARD")
-    version = next((v for c in parts for v in c.values("VERSION")), "4.0")
-    result.extra = ["VERSION:" + version, "UID:" + uid]
-    for card in parts:
-        result.extra.extend(
-            card.lines[i] for i, key in card.keys.items() if key not in ("VERSION", "UID")
-        )
-    if not any(c.values("FN") for c in parts) and raw.get("Name"):
-        result.extra.append("FN:" + _escape(raw["Name"].replace("\r", "")))
-    return result.render()
-
-
 def edit_cards(
     raw, bundles, *, name=None, emails=None, phones=None, org=None, title=None, note=None
 ):

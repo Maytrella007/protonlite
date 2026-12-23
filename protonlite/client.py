@@ -1260,53 +1260,21 @@ class ProtonMail:
                 card = Card(private, "VCARD")
                 if any(card.values(k) for k in ("EMAIL", "FN", "PRODID")):
                     raise ProtonError("Cannot move private properties into a signed card.")
-        return _contacts.merged_vcard(raw, self._user_keys), _snapshot(raw)
+        from .vcard import merged_vcard
 
-    def _vcard_parts(self, content, key="", snapshot=""):
-        card = Card(content, "VCARD")
-        if len(card.values("UID")) != 1:
-            raise ProtonError("Expected one contact UID.")
-        uid = card.values("UID")[0]
-        if not uid or not card.values("FN") or card.values("VERSION") not in (["4.0"], ["3.0"]):
-            raise ProtonError("Expected vCard with UID, version and name.")
+        return merged_vcard(raw, self._user_keys), _snapshot(raw)
+
+    def save_vcard(self, content, key="", snapshot=""):
+        """Create a contact or replace a reviewed vCard with the same UID."""
+        from .vcard import split_vcard
+
+        uid, public, private = split_vcard(content, creating=not key)
         if key:
             previous, tag = self.read_vcard(key, for_edit=True)
             if tag != snapshot or Card(previous, "VCARD").values("UID") != [uid]:
                 raise ProtonError("Contact changed.")
         elif snapshot:
             raise ProtonError("Missing resource.")
-        if len([l for l in card.lines if l]) != len(card.keys) + 2:
-            raise ProtonError("Nested contact data is unsupported.")
-
-        def part(lines):
-            return "BEGIN:VCARD\r\n" + "\r\n".join(lines) + "\r\nEND:VCARD\r\n"
-
-        public, private = [], []
-        creating_v4 = not key and card.values("VERSION") == ["4.0"]
-        if creating_v4:
-            public.append("VERSION:4.0")
-            private.append("VERSION:4.0")
-            if not card.values("PRODID"):
-                public.append("PRODID:-//protonlite//EN")
-        for i, k in card.keys.items():
-            line = card.lines[i]
-            if k in ("UID", "VERSION"):
-                if creating_v4:
-                    continue
-                public.append(line)
-                private.append(line)
-            elif k in ("PRODID", "FN", "EMAIL"):
-                public.append(line)
-            else:
-                private.append(line)
-        if creating_v4:
-            public.append("UID:" + uid)
-            private.append("UID:" + uid)
-        return uid, part(public), part(private) if len(private) > 2 else None
-
-    def save_vcard(self, content, key="", snapshot=""):
-        """Create a contact or replace a reviewed vCard with the same UID."""
-        _, public, private = self._vcard_parts(content, key, snapshot)
         cards = _contacts.make_cards(public, private, self._user_keys()[0])
         if key:
             self.api.put(f"/contacts/v4/contacts/{identifier(key)}", json_body={"Cards": cards})
@@ -1327,26 +1295,9 @@ class ProtonMail:
         rows = result.get("Responses")
         if not isinstance(rows, list) or len(rows) != 1:
             raise ContactCreateError()
-        return self._created_contact_id(rows[0])
+        from .vcard import created_contact_id
 
-    @staticmethod
-    def _created_contact_id(row):
-        if not isinstance(row, dict):
-            raise ContactCreateError()
-        if row.get("Code") not in (None, 1000) or row.get("Error"):
-            raise ContactCreateError(row.get("Code"))
-        response = row.get("Response")
-        if not isinstance(response, dict):
-            raise ContactCreateError(row.get("Code"))
-        if response.get("Code") not in (None, 1000) or response.get("Error"):
-            raise ContactCreateError(response.get("Code"))
-        contact = response.get("Contact")
-        if not isinstance(contact, dict):
-            raise ContactCreateError()
-        try:
-            return identifier(contact.get("ID"))
-        except ProtonError:
-            raise ContactCreateError() from None
+        return created_contact_id(rows[0])
 
     # -- attachments ------------------------------------------------------
 
