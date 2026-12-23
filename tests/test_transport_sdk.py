@@ -81,3 +81,30 @@ def test_get_retries_once():
         client.get("/fixture")
     sleep.assert_called_once_with(2)
     assert client._http.request.call_count == 2
+
+
+def test_single_contact_read_still_retries():
+    client = api.ProtonAPI()
+    limited = Mock(status_code=429, headers={"Retry-After": "1"})
+    success = Mock(status_code=200)
+    success.json.return_value = {"Code": 1000}
+    client._http.request = Mock(side_effect=[limited, success])
+    with patch("protonlite.api.time.sleep") as sleep:
+        assert client.get("/contacts/v4/contacts/id") == {"Code": 1000}
+    sleep.assert_called_once_with(1)
+    assert client._http.request.call_count == 2
+
+
+@pytest.mark.parametrize("method", ["POST", "multipart"])
+def test_malformed_error_payload_still_raises_api_error(method):
+    client = api.ProtonAPI()
+    response = Mock(status_code=502)
+    response.json.return_value = ["unexpected"]
+    client._http.request = Mock(return_value=response)
+    with pytest.raises(api.APIError) as caught:
+        if method == "multipart":
+            client.post_multipart("/fixture", {}, {})
+        else:
+            client.post("/fixture", json_body={})
+    assert caught.value.status == 502
+    client._http.request.assert_called_once()

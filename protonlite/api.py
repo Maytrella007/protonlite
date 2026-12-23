@@ -219,7 +219,7 @@ class ProtonAPI:
         if response.status_code == 429:
             delay = retry_after_seconds(response.headers.get("Retry-After"))
             # Let the importer schedule inventory retries outside a request.
-            inventory = path.startswith("/contacts/v4/contacts") and not path.endswith("/emails")
+            inventory = path in ("/contacts/v4/contacts", "/contacts/v4/contacts/export")
             if _retry and method == "GET" and not inventory and delay is not None and delay <= 30:
                 time.sleep(delay)
                 return self.request(
@@ -233,6 +233,8 @@ class ProtonAPI:
         except ValueError:
             raise APIError(response.status_code, None, response.text[:200]) from None
 
+        if not isinstance(payload, dict):
+            raise APIError(response.status_code, None, "Unexpected response format.")
         code = payload.get("Code")
         message = payload.get("Error", "")
 
@@ -316,6 +318,8 @@ class ProtonAPI:
             payload = response.json()
         except ValueError:
             raise APIError(response.status_code, None, response.text[:200]) from None
+        if not isinstance(payload, dict):
+            raise APIError(response.status_code, None, "Unexpected response format.")
         code = payload.get("Code")
         if not 200 <= response.status_code < 300 or (code is not None and code != _CODE_OK):
             raise APIError(response.status_code, code, payload.get("Error") or response.text[:200])
