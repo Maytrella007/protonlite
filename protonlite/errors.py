@@ -49,7 +49,8 @@ class SessionExpired(ProtonError):
 class APIError(ProtonError):
     """The API answered with an error payload."""
 
-    def __init__(self, status: int, code: int | None, message: str) -> None:
+    def __init__(self, status: int, code: int | None, message: str, *, retry_after=None) -> None:
+        self.retry_after = retry_after
         super().__init__(f"HTTP {status} (code {code}): {message}")
         self.status = status
         self.code = code

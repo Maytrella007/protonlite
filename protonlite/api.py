@@ -129,6 +129,25 @@ def _offered_method(methods: list[str]) -> str:
     return methods[0]
 
 
+def retry_after_seconds(value):
+    """Parse Retry-After delta seconds or an HTTP date. Never shorten a long wait."""
+    from email.utils import parsedate_to_datetime
+    from math import ceil
+    import re
+
+    if value is None:
+        return 5
+    try:
+        if re.fullmatch(r"[0-9]+", value.strip()):
+            return int(value)
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is not None:
+            return max(0, ceil(date.timestamp() - time.time()))
+    except (AttributeError, OverflowError, TypeError, ValueError, OSError):
+        pass
+    return None
+
+
 class ProtonAPI:
     """A thin, synchronous Proton API client."""
 
@@ -190,6 +209,7 @@ class ProtonAPI:
         response = self._http.request(
             method,
             f"{self.host}{path}",
+            allow_redirects=False,
             json=json_body,
             params=params,
             headers=headers,
@@ -197,19 +217,16 @@ class ProtonAPI:
         )
 
         if response.status_code == 429:
-            delay = int(response.headers.get("Retry-After", "5"))
-            if _retry and delay <= 30:
+            delay = retry_after_seconds(response.headers.get("Retry-After"))
+            # Let the importer schedule inventory retries outside a request.
+            inventory = path.startswith("/contacts/v4/contacts") and not path.endswith("/emails")
+            if _retry and method == "GET" and not inventory and delay is not None and delay <= 30:
                 time.sleep(delay)
                 return self.request(
-                    method,
-                    path,
-                    json_body=json_body,
-                    params=params,
-                    authenticated=authenticated,
-                    accept_multiple=accept_multiple,
-                    _retry=False,
+                    method, path, json_body=json_body, params=params,
+                    authenticated=authenticated, accept_multiple=accept_multiple, _retry=False,
                 )
-            raise APIError(429, None, f"rate limited; retry in {delay}s")
+            raise APIError(429, None, "Rate limited", retry_after=delay)
 
         try:
             payload = response.json()
@@ -234,7 +251,7 @@ class ProtonAPI:
             raise AuthError("Proton rejected the username or password.")
         if response.status_code == 401 and authenticated:
             # The access token lasts a day; the refresh token outlives it.
-            if _retry and self.session.refresh_token:
+            if _retry and method == "GET" and self.session.refresh_token:
                 self.refresh()
                 return self.request(
                     method,
@@ -249,7 +266,7 @@ class ProtonAPI:
         if code == _CODE_INVALID_TOKEN:
             raise SessionExpired("the stored token was revoked; log in again")
         ok_codes = {_CODE_OK, _CODE_MULTIPLE} if accept_multiple else {_CODE_OK}
-        if not response.ok or (code is not None and code not in ok_codes):
+        if not 200 <= response.status_code < 300 or (code is not None and code not in ok_codes):
             raise APIError(response.status_code, code, message or response.text[:200])
 
         return payload
@@ -284,20 +301,23 @@ class ProtonAPI:
         response = self._http.request(
             "POST",
             f"{self.host}{path}",
+            allow_redirects=False,
             data=data,
             files=files,
             headers=headers,
             timeout=self.timeout,
         )
-        if response.status_code == 401 and _retry and self.session.refresh_token:
-            self.refresh()
-            return self.post_multipart(path, data, files, _retry=False)
+        if response.status_code == 429:
+            delay = retry_after_seconds(response.headers.get("Retry-After"))
+            raise APIError(429, None, "Rate limited", retry_after=delay)
+        if response.status_code == 401:
+            raise SessionExpired("Upload authorization expired. Check the draft before retrying.")
         try:
             payload = response.json()
         except ValueError:
             raise APIError(response.status_code, None, response.text[:200]) from None
         code = payload.get("Code")
-        if not response.ok or (code is not None and code != _CODE_OK):
+        if not 200 <= response.status_code < 300 or (code is not None and code != _CODE_OK):
             raise APIError(response.status_code, code, payload.get("Error") or response.text[:200])
         return payload
 
