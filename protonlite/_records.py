@@ -12,10 +12,14 @@ def identifier(value):
 
 
 def batch_success(payload, count):
-    if not isinstance(payload, dict) or payload.get("Code") not in (None, 1000, 1001):
+    if (
+        not isinstance(payload, dict)
+        or payload.get("Error")
+        or payload.get("Code") not in (None, 1000, 1001)
+    ):
         raise ProtonError("Unconfirmed batch result.")
     replies = payload.get("Responses")
-    if replies is None and payload.get("Code") == 1000:
+    if "Responses" not in payload and payload.get("Code") == 1000:
         return
     if (
         not isinstance(replies, list)
@@ -23,7 +27,10 @@ def batch_success(payload, count):
         or len(replies) != count
         or any(
             not isinstance(r, dict)
+            or r.get("Error")
+            or r.get("Code") not in (None, 1000)
             or not isinstance(r.get("Response"), dict)
+            or r["Response"].get("Error")
             or r["Response"].get("Code") != 1000
             for r in replies
         )
