@@ -228,7 +228,7 @@ class ProtonAPI:
         if response.status_code == 429:
             delay = retry_after_seconds(response.headers.get("Retry-After"))
             # Let the importer schedule inventory retries outside a request.
-            inventory = path.startswith("/contacts/v4/contacts") and not path.endswith("/emails")
+            inventory = path in ("/contacts/v4/contacts", "/contacts/v4/contacts/export")
             if _retry and method == "GET" and not inventory and delay is not None and delay <= 30:
                 time.sleep(delay)
                 return self.request(
