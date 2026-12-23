@@ -20,7 +20,12 @@ def operation(permission="read"):
 
 
 def fields(row, keys):
-    return {key: row[key] for key in keys if key in row}
+    if not isinstance(row, dict):
+        raise ValueError("Invalid SimpleLogin response.")
+    result = {key: row[key] for key in keys if key in row}
+    if "mailboxes" in result:
+        result["mailboxes"] = [fields(box, MAILBOX) for box in result["mailboxes"]]
+    return result
 
 
 def number(value, minimum=1):
@@ -33,6 +38,21 @@ def address(value):
     if not re.fullmatch(r'[^\s@<>,;:"]{1,64}@[^\s@<>,;:"]{1,253}', value):
         raise ValueError()
     return value
+
+
+def _record(row, keys, *, expected_id=None):
+    result = fields(row, keys)
+    ident = number(result.get("id"))
+    if expected_id is not None and ident != expected_id:
+        raise ValueError("Unexpected SimpleLogin record.")
+    return result
+
+
+def _check_destinations(alias, expected):
+    actual = [number(box.get("id")) for box in alias.get("mailboxes", [])]
+    if sorted(actual) != sorted(expected):
+        raise ValueError("Forwarding destinations unconfirmed. Inspect the alias before retrying.")
+    return alias
 
 
 class API:
@@ -107,25 +127,28 @@ class API:
     @operation("write")
     def create_random_alias(self, note: str = "") -> dict[str, object]:
         """Create a random alias using SimpleLogin's default mailbox and settings."""
-        return fields(self.request("POST", "alias/random/new", {"note": note}), ALIAS)
+        return _record(self.request("POST", "alias/random/new", {"note": note}), ALIAS)
 
     def verified(self, mailbox_ids):
-        if not mailbox_ids or len(set(mailbox_ids)) != len(mailbox_ids):
+        if not isinstance(mailbox_ids, list) or not mailbox_ids:
+            raise ValueError()
+        mailbox_ids = [number(i) for i in mailbox_ids]
+        if len(set(mailbox_ids)) != len(mailbox_ids):
             raise ValueError()
         valid = {
-            row["id"]
+            number(row.get("id"))
             for row in self.list_forwarding_mailboxes()["mailboxes"]
             if row.get("verified") is True
         }
-        if any(number(i) not in valid for i in mailbox_ids):
+        if not set(mailbox_ids).issubset(valid):
             raise ValueError()
         return mailbox_ids
 
-    @operation("write")
+    @operation("forwarding")
     def create_custom_alias(
         self, prefix: str, signed_suffix: str, mailbox_ids: list[int], note: str = ""
     ) -> dict[str, object]:
-        """Create an alias with a signed suffix from alias_options. Without forwarding permission use only the verified default mailbox."""
+        """Create an alias using a signed suffix and verified forwarding destinations."""
         if not prefix.strip() or not signed_suffix:
             raise ValueError()
         data = dict(
@@ -134,13 +157,14 @@ class API:
             mailbox_ids=self.verified(mailbox_ids),
             note=note,
         )
-        return fields(self.request("POST", "v3/alias/custom/new", data), ALIAS)
+        result = _record(self.request("POST", "v3/alias/custom/new", data), ALIAS)
+        return _check_destinations(result, data["mailbox_ids"])
 
     @operation("write")
     def set_alias_enabled(self, alias_id: int, enabled: bool) -> dict[str, object]:
         """Enable or disable an alias. Check current state before toggling once."""
         path = f"aliases/{number(alias_id)}"
-        current = self.request("GET", path)["enabled"]
+        current = _record(self.request("GET", path), ALIAS, expected_id=alias_id)["enabled"]
         if type(enabled) is not bool or type(current) is not bool:
             raise ValueError()
         if current != enabled and self.request("POST", path + "/toggle")["enabled"] is not enabled:
@@ -150,7 +174,7 @@ class API:
     @operation("write")
     def create_reverse_alias(self, alias_id: int, contact: str) -> dict[str, object]:
         """Get or create a reverse address for one bare contact email. Sends no mail."""
-        return fields(
+        return _record(
             self.request(
                 "POST",
                 f"aliases/{number(alias_id)}/contacts",
@@ -162,27 +186,34 @@ class API:
     @operation("forwarding")
     def add_forwarding_mailbox(self, email: str) -> dict[str, object]:
         """Add a forwarding mailbox. SimpleLogin sends a verification email."""
-        return fields(self.request("POST", "mailboxes", {"email": address(email)}), MAILBOX)
+        return _record(self.request("POST", "mailboxes", {"email": address(email)}), MAILBOX)
 
     @operation("forwarding")
     def set_alias_mailboxes(self, alias_id: int, mailbox_ids: list[int]) -> dict[str, object]:
         """Replace all forwarding destinations of one alias with verified mailbox IDs."""
         path = f"aliases/{number(alias_id)}"
-        self.request("PATCH", path, {"mailbox_ids": self.verified(mailbox_ids)})
-        return fields(self.request("GET", path), ALIAS)
+        expected = self.verified(mailbox_ids)
+        self.request("PATCH", path, {"mailbox_ids": expected})
+        result = _record(self.request("GET", path), ALIAS, expected_id=alias_id)
+        return _check_destinations(result, expected)
 
     @operation("forwarding")
     def set_default_forwarding_mailbox(self, mailbox_id: int) -> dict[str, object]:
         """Make a verified mailbox the default destination for future aliases."""
         self.verified([mailbox_id])
         self.request("PUT", f"mailboxes/{number(mailbox_id)}", {"default": True})
+        rows = self.list_forwarding_mailboxes()["mailboxes"]
+        defaults = [number(row.get("id")) for row in rows if row.get("default") is True]
+        if defaults != [mailbox_id]:
+            raise ValueError("Default forwarding mailbox unconfirmed.")
         return {"id": mailbox_id, "default": True}
 
     @operation("delete")
     def delete_alias(self, alias_id: int, confirm_email: str) -> dict[str, object]:
         """Delete one alias after explicit approval of its exact address and ID."""
         path = f"aliases/{number(alias_id)}"
-        if self.request("GET", path)["email"] != address(confirm_email):
+        current = _record(self.request("GET", path), ALIAS, expected_id=alias_id)
+        if current.get("email") != address(confirm_email):
             raise ValueError()
         if self.request("DELETE", path).get("deleted") is not True:
             raise ValueError()

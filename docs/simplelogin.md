@@ -17,3 +17,10 @@ must be verified. `set_alias_mailboxes` replaces the entire set. Alias deletion
 requires both an ID and matching address. Creating a reverse alias sends no mail.
 The operation registry describes permissions for hosts. The calling application
 must enforce them.
+
+Creating a custom alias selects forwarding destinations and requires the
+forwarding grant. If a destination change cannot be confirmed, inspect the
+current alias or default mailbox before retrying. The write may have succeeded.
+
+See the [SimpleLogin API documentation](https://github.com/simple-login/app/blob/master/docs/api.md)
+for the alias and mailbox response formats.

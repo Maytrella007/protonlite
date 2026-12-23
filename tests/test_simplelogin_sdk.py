@@ -3,9 +3,17 @@ import pytest
 from protonlite import simplelogin
 
 
-def test_alias_identity_required_for_deletion():
+@pytest.mark.parametrize(
+    "row",
+    [
+        {"id": 1, "email": "different@example.org"},
+        {"id": 2, "email": "owner@example.org"},
+        {"email": "owner@example.org"},
+    ],
+)
+def test_alias_identity_required_for_deletion(row):
     api = simplelogin.API("dummy")
-    api.request = Mock(return_value={"email": "different@example.org"})
+    api.request = Mock(return_value=row)
     with pytest.raises(ValueError):
         api.delete_alias(1, "owner@example.org")
     api.request.assert_called_once_with("GET", "aliases/1")
@@ -13,7 +21,7 @@ def test_alias_identity_required_for_deletion():
 
 def test_enable_does_not_toggle_a_matching_alias():
     api = simplelogin.API("dummy")
-    api.request = Mock(return_value={"enabled": True})
+    api.request = Mock(return_value={"id": 2, "enabled": True})
     assert api.set_alias_enabled(2, True) == {"id": 2, "enabled": True}
     api.request.assert_called_once_with("GET", "aliases/2")
 
@@ -31,9 +39,12 @@ def test_only_verified_destinations_are_accepted(ids):
 
 def test_filtered_response_and_single_reverse_contact():
     api = simplelogin.API("dummy")
-    api.request = Mock(return_value={"reverse_alias": "reverse@example.org", "private": "omitted"})
+    api.request = Mock(
+        return_value={"id": 3, "reverse_alias": "reverse@example.org", "private": "omitted"}
+    )
     assert api.create_reverse_alias(4, "example@example.org") == {
-        "reverse_alias": "reverse@example.org"
+        "id": 3,
+        "reverse_alias": "reverse@example.org",
     }
     api.request.assert_called_once_with(
         "POST", "aliases/4/contacts", {"contact": "example@example.org"}
@@ -73,3 +84,42 @@ def test_httpx_transport_with_mock_endpoint(monkeypatch):
         httpx, "Client", lambda **kwargs: client(transport=httpx.MockTransport(respond), **kwargs)
     )
     assert simplelogin.API("fixture").simplelogin_stats()["nb_alias"] == 4
+
+
+def test_alias_forwarding_verifies_readback_and_filters_nested_data():
+    api = simplelogin.API("dummy")
+    listing = {"mailboxes": [{"id": 1, "verified": True}, {"id": 2, "verified": True}]}
+    saved = {"id": 7, "mailboxes": [{"id": 2, "secret": "private"}, {"id": 1}]}
+    api.request = Mock(side_effect=[listing, {}, saved])
+    assert api.set_alias_mailboxes(7, [1, 2]) == {"id": 7, "mailboxes": [{"id": 2}, {"id": 1}]}
+    assert api.request.call_args_list[1].args == ("PATCH", "aliases/7", {"mailbox_ids": [1, 2]})
+
+
+@pytest.mark.parametrize(
+    "readback", [{"id": 7, "mailboxes": [{"id": 2}]}, {"id": 8, "mailboxes": [{"id": 1}]}]
+)
+def test_changed_forwarding_result_is_not_success(readback):
+    api = simplelogin.API("dummy")
+    listing = {"mailboxes": [{"id": 1, "verified": True}]}
+    api.request = Mock(side_effect=[listing, {}, readback])
+    with pytest.raises(ValueError):
+        api.set_alias_mailboxes(7, [1])
+    assert [c.args[0] for c in api.request.call_args_list] == ["GET", "PATCH", "GET"]
+
+
+def test_default_mailbox_readback_required():
+    api = simplelogin.API("dummy")
+    listing = {"mailboxes": [{"id": 1, "verified": True, "default": False}]}
+    api.request = Mock(side_effect=[listing, {}, listing])
+    with pytest.raises(ValueError, match="unconfirmed"):
+        api.set_default_forwarding_mailbox(1)
+    assert [c.args[0] for c in api.request.call_args_list] == ["GET", "PUT", "GET"]
+
+
+def test_creation_requires_confirmation_and_custom_forwarding_grant():
+    assert simplelogin.TOOLS["create_custom_alias"] == "forwarding"
+    api = simplelogin.API("dummy")
+    api.request = Mock(return_value={})
+    with pytest.raises(ValueError):
+        api.create_random_alias()
+    api.request.assert_called_once()
