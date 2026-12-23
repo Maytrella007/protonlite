@@ -160,7 +160,7 @@ class ProtonAPI:
     # -- plumbing ---------------------------------------------------------
 
     def set_verification_token(self, token: str, method: str = "captcha") -> None:
-        """Attach a completed verification to the next login POST only."""
+        """Use a completed verification on the next login attempt only."""
         self._verification = {
             "x-pm-human-verification-token": token,
             "x-pm-human-verification-token-type": method,
@@ -361,6 +361,9 @@ class ProtonAPI:
         handshake for nothing. At most
         *verification_rounds* checks are answered before giving up.
         """
+        # Do not leave a preloaded answer on a reusable client if the info
+        # request or proof generation fails before the login POST.
+        pending, self._verification = self._verification, {}
         info = self.post(
             "/auth/v4/info", json_body={"Username": username}, authenticated=False
         )
@@ -371,6 +374,7 @@ class ProtonAPI:
             signed_modulus=info["Modulus"],
             b64_server_ephemeral=info["ServerEphemeral"],
         )
+        self._verification = pending
         auth = self._authenticate(
             {
                 "Username": username,

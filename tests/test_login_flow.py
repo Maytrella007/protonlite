@@ -156,3 +156,20 @@ def test_preloaded_verification_is_consumed_even_when_rejected(make_server):
     with pytest.raises(HumanVerificationRequired):
         api.login("me@proton.me", b"pw")
     assert server.log == [INFO, _auth("expired"), INFO, _auth(None)]
+
+
+def test_aborted_login_setup_discards_preloaded_verification(make_server, monkeypatch):
+    server = make_server()
+    api = ProtonAPI()
+    api.set_verification_token("previous-attempt")
+    with monkeypatch.context() as scoped:
+        def unavailable(*args, **kwargs):
+            raise TimeoutError
+
+        scoped.setattr(api, "post", unavailable)
+        with pytest.raises(TimeoutError):
+            api.login("first@example.org", b"pw")
+
+    with pytest.raises(HumanVerificationRequired):
+        api.login("me@proton.me", b"pw")
+    assert server.log == [INFO, _auth(None)]
