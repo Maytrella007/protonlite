@@ -1071,6 +1071,114 @@ class ProtonMail:
             page += 1
         return out
 
+    def contact_groups(self):
+        """Return groups with review snapshots and the contact-email ID index."""
+        import hashlib
+        import json
+        from ._records import identifier
+
+        labels = self.api.get("/core/v4/labels", params={"Type": 2})["Labels"]
+        groups = {}
+        for row in labels:
+            key = identifier(row["ID"])
+            if key in groups or not isinstance(row.get("Name"), str):
+                raise ProtonError("Invalid contact label index.")
+            groups[key] = {"id": key, "name": row["Name"], "members": {}}
+
+        index = {}
+        expected = None
+        for page in range(1000):
+            payload = self.api.get(
+                "/contacts/v4/contacts/emails", params={"PageSize": 100, "Page": page}
+            )
+            rows, total = payload.get("ContactEmails"), payload.get("Total")
+            if not isinstance(rows, list) or type(total) is not int or total < 0:
+                raise ProtonError("Invalid contact index.")
+            if expected is None:
+                expected = total
+            if total != expected or len(index) + len(rows) > total:
+                raise ProtonError("Contact index changed.")
+            for row in rows:
+                if not isinstance(row, dict) or not isinstance(row.get("LabelIDs"), list):
+                    raise ProtonError("Missing membership information.")
+                key, email = identifier(row.get("ID")), row.get("Email")
+                if key in index or not isinstance(email, str) or not email:
+                    raise ProtonError("Invalid or duplicate indexed email.")
+                index[key] = email
+                for label in row["LabelIDs"]:
+                    if identifier(label) in groups:
+                        groups[label]["members"][key] = email
+            if len(index) == total:
+                break
+            if not rows:
+                raise ProtonError("Incomplete contact index.")
+        else:
+            raise ProtonError("Too many contacts.")
+        for group in groups.values():
+            group["snapshot"] = hashlib.sha256(
+                json.dumps(group, sort_keys=True).encode()
+            ).hexdigest()
+        return groups, index
+
+    def save_contact_group(self, group_id, name, emails, snapshot):
+        """Create or reconcile one group, returning the verified membership."""
+        from ._records import identifier, batch_success
+
+        if not isinstance(name, str) or not name.strip() or not isinstance(emails, (list, tuple)):
+            raise ProtonError("Invalid contact group.")
+        groups, index = self.contact_groups()
+        by_email = {}
+        for key, address in index.items():
+            by_email.setdefault(address.casefold(), []).append(key)
+        wanted = {}
+        for email in emails:
+            matches = by_email.get(email.casefold(), []) if isinstance(email, str) else []
+            if len(matches) != 1:
+                raise ProtonError("Expected one indexed address per member.")
+            key = matches[0]
+            wanted[key] = index[key]
+        if any(
+            g["id"] != group_id and g["name"].casefold() == name.casefold() for g in groups.values()
+        ):
+            raise ProtonError("Group name already taken.")
+        if group_id:
+            old = groups.get(identifier(group_id))
+            if old is None:
+                raise ProtonError("Group no longer exists.")
+            if snapshot != old["snapshot"]:
+                raise ProtonError("Group changed.")
+            previous = set(old["members"])
+            if old["name"] != name:
+                self.update_label(group_id, name=name)
+        else:
+            if snapshot:
+                raise ProtonError("Missing existing group.")
+            previous = set()
+            label = self.api.post(
+                "/core/v4/labels",
+                json_body={"Name": name, "Type": 2, "Color": "#8080FF"},
+            )["Label"]
+            group_id = identifier(label["ID"])
+            if group_id in groups:
+                raise ProtonError("Group creation returned an existing group.")
+        for verb, ids in (
+            ("label", wanted.keys() - previous),
+            ("unlabel", previous - wanted.keys()),
+        ):
+            values = sorted(ids)
+            for n in range(0, len(values), 100):
+                chunk = values[n : n + 100]
+                reply = self.api.put(
+                    f"/contacts/v4/contacts/emails/{verb}",
+                    json_body={"LabelID": group_id, "ContactEmailIDs": chunk},
+                    accept_multiple=True,
+                )
+                batch_success(reply, len(chunk))
+        current = self.contact_groups()[0].get(group_id)
+        if not current or current["members"] != wanted or current["name"] != name:
+            raise ProtonError("Inspect partially updated group.")
+        return current
+
     def get_contact(self, contact_id: str) -> "_contacts.Contact":
         """One contact's full details, with its vCard decrypted and parsed."""
         raw = self.api.get(f"/contacts/v4/contacts/{contact_id}")["Contact"]
