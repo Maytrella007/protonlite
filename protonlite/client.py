@@ -521,7 +521,7 @@ class ProtonMail:
         )
         return self._batch_ok(payload, len(ids))
 
-    def cleanup_rows(self, label_id):
+    def cleanup_rows(self, label_id: str) -> list[MessageSummary]:
         """List one complete Trash or Spam inventory for review."""
         from ._records import identifier
 
@@ -540,8 +540,10 @@ class ProtonMail:
                     "Desc": 1,
                 },
             )
+            if not isinstance(result, dict) or not isinstance(result.get("Messages"), list):
+                raise ProtonError("Invalid folder scan.")
             rows = result["Messages"]
-            total = result["Total"]
+            total = result.get("Total")
             if (
                 type(total) is not int
                 or total < 0
@@ -550,8 +552,10 @@ class ProtonMail:
                 raise ProtonError("Folder changed during review.")
             expected = total
             for raw in rows:
-                ident = identifier(raw["ID"])
-                if ident in out or label_id not in raw.get("LabelIDs", []):
+                if not isinstance(raw, dict) or not isinstance(raw.get("LabelIDs"), list):
+                    raise ProtonError("Invalid message in folder scan.")
+                ident = identifier(raw.get("ID"))
+                if ident in out or label_id not in raw["LabelIDs"]:
                     raise ProtonError("Inconsistent folder contents.")
                 out[ident] = MessageSummary.from_api(raw)
             if len(out) == total:
@@ -560,26 +564,38 @@ class ProtonMail:
                 break
         raise ProtonError("Incomplete folder scan.")
 
-    def delete_reviewed(self, label_id, ids):
+    def delete_reviewed(self, label_id: str, ids: list[str] | tuple[str, ...]) -> None:
         """Permanently delete an explicit batch in its reviewed Trash or Spam folder."""
         from ._records import identifier, batch_success
 
         if (
             label_id not in ("3", "4")
+            or not isinstance(ids, (list, tuple))
             or not 1 <= len(ids) <= 100
-            or len(set(ids)) != len(ids)
         ):
             raise ProtonError("Invalid cleanup batch.")
+        checked = [identifier(i) for i in ids]
+        if len(set(checked)) != len(checked):
+            raise ProtonError("Duplicate message IDs.")
         result = self.api.put(
             "/mail/v4/messages/delete",
-            json_body={"IDs": [identifier(i) for i in ids], "CurrentLabelID": label_id},
+            json_body={"IDs": checked, "CurrentLabelID": label_id},
             accept_multiple=True,
+            _retry=False,
         )
         batch_success(result, len(ids))
 
     def empty_folder(self, label: str) -> None:
-        """Whole-folder deletion cannot honor a reviewed set of messages."""
-        raise ProtonError("Use cleanup_rows and delete_reviewed with explicit message IDs.")
+        """Permanently delete everything in a system folder (Trash or Spam).
+
+        This is the "Empty trash" button: it clears the whole folder in one
+        call and cannot be undone. Proton only allows it for Trash and Spam,
+        not for custom folders or the inbox.
+        """
+        label_id = SYSTEM_LABELS.get(label, label)
+        if label_id not in (SYSTEM_LABELS["trash"], SYSTEM_LABELS["spam"]):
+            raise ProtonError("only Trash and Spam can be emptied")
+        self.api.delete("/mail/v4/messages/empty", params={"LabelID": label_id})
 
     def storage(self) -> dict[str, Any]:
         """The account's storage usage, in bytes.
