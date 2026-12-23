@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import datetime
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +20,7 @@ from . import (
 )
 from .accounts import Account, AccountStore, default_root
 from .api import _CODE_OK, ProtonAPI, Session, read_session, write_session
+from .cardedit import Card, _head, _snapshot, _check_snapshot, identifier
 from .crypto import KeyBundle
 from .errors import MailboxPasswordRequired, ProtonError, SessionExpired
 from .send import SCHEME_CLEAR, SCHEME_INTERNAL, SESSION_KEY_ALGORITHM
@@ -631,6 +633,16 @@ class ProtonMail:
             return keys[0]["PublicKey"]
         return None
 
+    def _calendar_member(self, calendar_id: str) -> dict:
+        calendar = next((c for c in self.list_calendars() if c["ID"] == calendar_id), None)
+        if calendar is None:
+            raise ProtonError(f"unknown calendar {calendar_id}")
+        mine = {a["ID"] for a in self.addresses()}
+        member = next((m for m in calendar["Members"] if m.get("AddressID") in mine), None)
+        if member is None:
+            raise ProtonError("no member of this calendar matches a signed-in address")
+        return member
+
     def create_event(
         self,
         calendar_id: str,
@@ -643,30 +655,59 @@ class ProtonMail:
         attendees: list[str] | None = None,
         notify_minutes: int | None = None,
         from_address: str | None = None,
+        rrule: str = "",
     ) -> dict[str, Any]:
         """Create an event on a calendar as the organizer.
 
         Returns {"id", "attendees": [(email, token)], "invite_ics"}. The caller
         sends the invite_ics to the attendees itself (an ordinary gated mail),
-        since Proton's backend does not email them on create.
+        since Proton's backend does not email them on create. Standalone
+        recurring events do not generate an invitation.
         """
+        return self._create_event(
+            calendar_id,
+            summary=summary,
+            start=start,
+            end=end,
+            location=location,
+            description=description,
+            attendees=attendees,
+            notify_minutes=notify_minutes,
+            from_address=from_address,
+            rrule=rrule,
+        )
+
+    def _create_event(
+        self,
+        calendar_id,
+        *,
+        summary,
+        start,
+        end,
+        location="",
+        description="",
+        attendees=None,
+        notify_minutes=None,
+        from_address=None,
+        rrule="",
+        source_card=None,
+    ):
         import datetime as dt
         import uuid
 
         attendees = [a.strip() for a in (attendees or []) if a.strip()]
-        calendar = next((c for c in self.list_calendars() if c["ID"] == calendar_id), None)
-        if calendar is None:
-            raise ProtonError(f"unknown calendar {calendar_id}")
-        member_id = calendar["Members"][0]["ID"]
-        mine = {a["ID"] for a in self.addresses()}
-        member = next((m for m in calendar["Members"] if m.get("AddressID") in mine), None)
-        if member is None:
-            raise ProtonError("no member of this calendar matches a signed-in address")
+        if rrule:
+            if source_card or attendees:
+                raise ProtonError("Use a standalone recurring event without attendees.")
+            _calendar.validate_time_range(start, end)
+            _calendar.validate_rule(rrule, start)
+        member = self._calendar_member(calendar_id)
+        member_id = member["ID"]
         organizer_email = from_address or member["Email"]
         signer = self._keys_for_address(member["AddressID"])[0]
         cal_key = self._calendar_keyring(calendar_id).armored
 
-        uid = f"{uuid.uuid4()}@proton.me"
+        uid = source_card.values("UID")[0] if source_card else f"{uuid.uuid4()}@proton.me"
 
         def ical(d: "dt.datetime") -> str:
             return d.astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -675,17 +716,55 @@ class ProtonMail:
         dtstart, dtend = ical(start), ical(end)
         session_key = os.urandom(32)
 
+        def timing(name, value):
+            zone = getattr(value.tzinfo, "key", None)
+            if zone and rrule:
+                return (f"{name};TZID={zone}", value.strftime("%Y%m%dT%H%M%S"))
+            return (name, ical(value))
+
         # Shared, signed-but-clear: the timing and organizer anyone may see.
         clear_vcal = _calendar.vevent(
             uid,
             [
                 ("DTSTAMP", dtstamp),
-                ("DTSTART", dtstart),
-                ("DTEND", dtend),
+                timing("DTSTART", start),
+                timing("DTEND", end),
+                *([("RRULE", rrule)] if rrule else []),
                 ("SEQUENCE", "0"),
                 (f"ORGANIZER;CN={organizer_email}", f"mailto:{organizer_email}"),
             ],
         )
+        if source_card:
+            organizer = source_card.values("ORGANIZER")
+            if organizer and [v.casefold() for v in organizer] != [
+                "mailto:" + organizer_email.casefold()
+            ]:
+                raise ProtonError("An organizer must own this calendar.")
+            signed = {
+                "UID",
+                "DTSTAMP",
+                "DTSTART",
+                "DTEND",
+                "SEQUENCE",
+                "ORGANIZER",
+                "RRULE",
+                "EXDATE",
+                "RDATE",
+                "STATUS",
+                "TRANSP",
+            }
+            # Keep timezone definitions and calendar metadata outside the signed payload.
+            current = Card(_calendar.vevent(uid, []), "VEVENT")
+            current.extra.extend(
+                source_card.lines[i]
+                for i, key in source_card.keys.items()
+                if key in signed and key != "UID"
+            )
+            if not organizer:
+                current.extra.append("ORGANIZER:mailto:" + organizer_email)
+            if not source_card.values("DTSTAMP"):
+                current.extra.append("DTSTAMP:" + dtstamp)
+            clear_vcal = current.render()
         clear_sig = _calendar.detached_signature(clear_vcal, signer)
 
         # Shared, encrypted: the title, place and notes.
@@ -693,6 +772,12 @@ class ProtonMail:
             uid,
             [("SUMMARY", summary), ("LOCATION", location), ("DESCRIPTION", description)],
         )
+        if source_card:
+            private = Card(_calendar.vevent(uid, []), "VEVENT")
+            private.extra.extend(
+                source_card.lines[i] for i, key in source_card.keys.items() if key not in signed
+            )
+            enc_vcal = private.render()
         enc_data, enc_sig = _calendar.encrypt_card(enc_vcal, session_key, cal_key, signer=signer)
 
         event: dict[str, Any] = {
@@ -734,7 +819,7 @@ class ProtonMail:
             if added_proton:
                 event["AddedProtonAttendees"] = added_proton
 
-        body = {"MemberID": member_id, "Events": [{"Overwrite": 1, "Event": event}]}
+        body = {"MemberID": member_id, "Events": [{"Overwrite": 0 if source_card else 1, "Event": event}]}
         payload = self.api.put(
             f"/calendar/v1/{calendar_id}/events/sync", json_body=body, accept_multiple=True
         )
@@ -746,6 +831,8 @@ class ProtonMail:
         if not new_id:
             raise ProtonError(f"the calendar did not accept the event ({payload.get('Code')})")
 
+        if source_card or rrule:
+            return {"id": new_id, "attendees": [], "invite_ics": ""}
         invite_ics = _calendar.build_invite_ics(
             uid=uid,
             dtstamp=dtstamp,
@@ -773,6 +860,13 @@ class ProtonMail:
                 continue
         return None
 
+    def review_event(self, calendar_id: str, event_id: str):
+        """Read the stored event, including the unexpanded recurrence fields."""
+        raw = self._raw_event(calendar_id, event_id)
+        if raw.get("ID") != event_id:
+            raise ProtonError("Unexpected event.")
+        return _calendar.decrypt_event(raw, self._calendar_keyring(calendar_id)), _snapshot(raw)
+
     def update_event(
         self,
         calendar_id: str,
@@ -784,6 +878,7 @@ class ProtonMail:
         location: str | None = None,
         description: str | None = None,
         notify_minutes: "int | None | str" = "keep",
+        expected_snapshot: str = "",
     ) -> dict[str, Any]:
         """Edit an event's own fields, keeping anything not passed.
 
@@ -791,24 +886,14 @@ class ProtonMail:
         packet) and bumps SEQUENCE only when the time changes, matching Proton.
         """
         import datetime as dt
-        import re
 
         raw = self._raw_event(calendar_id, event_id)
         bundle = self._calendar_keyring(calendar_id)
+        _check_snapshot(raw, event_id, expected_snapshot)
+        clear_card, private_card = _calendar.editable_cards(raw, bundle)
+        uid = clear_card.values("UID")[0]
+        sequence = int((clear_card.values("SEQUENCE") or ["0"])[0])
         current = _calendar.decrypt_event(raw, bundle)
-
-        uid, sequence = "", 0
-        for card in raw.get("SharedEvents", []):
-            if card.get("Type") in (0, 2):
-                data = card.get("Data", "")
-                m = re.search(r"UID:(.+)", data)
-                if m:
-                    uid = m.group(1).strip()
-                s = re.search(r"SEQUENCE:(\d+)", data)
-                if s:
-                    sequence = int(s.group(1))
-        if not uid or not raw.get("SharedKeyPacket"):
-            raise ProtonError("this event cannot be edited (missing UID or key packet)")
         session_key = _calendar.recover_session_key(raw["SharedKeyPacket"], bundle)
 
         new_summary = current.title if summary is None else summary
@@ -819,13 +904,8 @@ class ProtonMail:
         if start is not None or end is not None:
             sequence += 1
 
-        calendar = next(c for c in self.list_calendars() if c["ID"] == calendar_id)
-        member_id = calendar["Members"][0]["ID"]
-        mine = {a["ID"] for a in self.addresses()}
-        member = next((m for m in calendar["Members"] if m.get("AddressID") in mine), None)
-        if member is None:
-            raise ProtonError("no member of this calendar matches a signed-in address")
-        organizer_email = member["Email"]
+        member = self._calendar_member(calendar_id)
+        member_id = member["ID"]
         signer = self._keys_for_address(member["AddressID"])[0]
         cal_key = bundle.armored
 
@@ -833,21 +913,38 @@ class ProtonMail:
             return d.astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
         dtstamp = ical(dt.datetime.now(dt.timezone.utc))
-        clear = _calendar.vevent(
-            uid,
-            [
-                ("DTSTAMP", dtstamp),
-                ("DTSTART", ical(new_start)),
-                ("DTEND", ical(new_end)),
-                ("SEQUENCE", str(sequence)),
-                (f"ORGANIZER;CN={organizer_email}", f"mailto:{organizer_email}"),
-            ],
-        )
+        clear_card.set("DTSTAMP", [dtstamp])
+        if start is not None or end is not None:
+            if current.full_day or current.rrule or current.recurrence_id is not None:
+                raise ProtonError(
+                    "Changing all-day or series times requires a calendar-aware editor."
+                )
+            _calendar.validate_time_range(new_start, new_end)
+            if any(
+                clear_card.values(k)
+                for k in ("DURATION", "RRULE", "RECURRENCE-ID", "EXDATE", "RDATE")
+            ) or any(
+                len(clear_card.values(k)) != 1 or "T" not in clear_card.values(k)[0]
+                for k in ("DTSTART", "DTEND")
+            ):
+                raise ProtonError("Unsupported timing rule.")
+            clear_card.set("SEQUENCE", [str(sequence)])
+            if start is not None:
+                clear_card.set("DTSTART", [ical(start)], reset_params=True)
+            if end is not None:
+                clear_card.set("DTEND", [ical(end)], reset_params=True)
+        for key, value in (
+            ("SUMMARY", summary),
+            ("LOCATION", location),
+            ("DESCRIPTION", description),
+        ):
+            if value is not None:
+                if clear_card.values(key) or len(private_card.values(key)) > 1:
+                    raise ProtonError("Ambiguous event property.")
+                private_card.set(key, [_calendar._escape(value)])
+        clear = clear_card.render()
         clear_sig = _calendar.detached_signature(clear, signer)
-        enc = _calendar.vevent(
-            uid,
-            [("SUMMARY", new_summary), ("LOCATION", new_location), ("DESCRIPTION", new_description)],
-        )
+        enc = private_card.render()
         enc_data, enc_sig = _calendar.encrypt_card(enc, session_key, cal_key, signer=signer)
         event: dict[str, Any] = {
             "SharedEventContent": [
@@ -855,7 +952,7 @@ class ProtonMail:
                 {"Type": 3, "Data": enc_data, "Signature": enc_sig},
             ],
             "Permissions": 1,
-            "Color": None,
+            "Color": raw.get("Color"),
         }
         if notify_minutes != "keep":
             event["Notifications"] = (
@@ -1027,18 +1124,131 @@ class ProtonMail:
                 return created["ID"]
         raise ProtonError(f"the calendar did not accept the invitation ({payload.get('Responses')})")
 
-    def delete_event(self, calendar_id: str, event_id: str) -> bool:
+    def delete_event(self, calendar_id: str, event_id: str, *, expected_snapshot: str = "") -> bool:
         """Delete one event. Returns True when the calendar accepted it."""
-        calendar = next((c for c in self.list_calendars() if c["ID"] == calendar_id), None)
-        if calendar is None:
-            raise ProtonError(f"unknown calendar {calendar_id}")
-        member_id = calendar["Members"][0]["ID"]
+        if expected_snapshot:
+            _check_snapshot(self._raw_event(calendar_id, event_id), event_id, expected_snapshot)
+        member_id = self._calendar_member(calendar_id)["ID"]
         payload = self.api.put(
             f"/calendar/v1/{calendar_id}/events/sync",
             json_body={"MemberID": member_id, "Events": [{"ID": event_id, "DeletionReason": 0}]},
             accept_multiple=True,
         )
-        return payload.get("Code") in (_CODE_OK, 1001)
+        return (
+            payload.get("Code") in (_CODE_OK, 1001)
+            and self._batch_ok(payload, int(payload.get("Code") == _CODE_OK)) == 1
+        )
+
+    def read_ical(self, calendar_id, event_id):
+        """Return the combined iCalendar event and its snapshot."""
+        raw = self._raw_event(identifier(calendar_id), identifier(event_id))
+        if raw.get("ID") != event_id:
+            raise ProtonError("Different event.")
+        bundle = self._calendar_keyring(calendar_id)
+        main, private = _calendar.editable_cards(raw, bundle)
+        extra = [private]
+        for row in raw.get("AttendeesEvents", []):
+            data = row["Data"]
+            if row["Type"] in (1, 3):
+                data = crypto.decrypt_attachment(
+                    base64.b64decode(raw["SharedKeyPacket"]),
+                    base64.b64decode(data),
+                    [bundle],
+                ).decode()
+            extra.append(Card(data, "VEVENT"))
+        for card in extra:
+            if card.values("UID") != main.values("UID"):
+                raise ProtonError("Event UID mismatch.")
+            start = next(i for i, l in enumerate(card.lines) if l.upper() == "BEGIN:VEVENT")
+            main.extra.extend(
+                card.lines[i] for i in range(start + 1, card.end) if card.keys.get(i) != "UID"
+            )
+        return main.render(), _snapshot(raw)
+
+    def save_ical(self, calendar_id, content, key="", snapshot=""):
+        """Create a standalone event or edit the text of an existing reviewed event."""
+        identifier(calendar_id)
+        parsed = Card(content, "VEVENT")
+        if len(parsed.values("UID")) != 1:
+            raise ProtonError("Expected one event UID.")
+        uid = parsed.values("UID")[0]
+        if not uid or not parsed.values("DTSTART") or not parsed.values("DTEND"):
+            raise ProtonError("Expected a complete event.")
+        if key:
+            existing, tag = self.read_ical(calendar_id, key)
+            old = Card(existing, "VEVENT")
+            if snapshot != tag or old.values("UID") != [uid]:
+                raise ProtonError("Event changed.")
+            fields = {
+                "SUMMARY": "summary",
+                "LOCATION": "location",
+                "DESCRIPTION": "description",
+            }
+
+            def other(card):
+                return [l for i, l in enumerate(card.lines) if l and card.keys.get(i) not in fields]
+
+            if other(old) != other(parsed):
+                raise ProtonError("Use the typed event tools for time or attendee changes.")
+
+            def property_head(card, prop):
+                # The typed setter preserves an existing head or inserts a bare property.
+                return next((_head(card.lines[i])[0] for i, k in card.keys.items() if k == prop), prop)
+
+            changes = {}
+            for prop, argument in fields.items():
+                values, previous = parsed.values(prop), old.values(prop)
+                if len(values) > 1 or len(previous) > 1:
+                    raise ProtonError("Ambiguous property.")
+                if property_head(parsed, prop) != property_head(old, prop):
+                    raise ProtonError("Editing iCalendar property parameters is unsupported.")
+                if values != previous:
+                    changes[argument] = _calendar._unescape(values[0]) if values else ""
+            if changes:
+                self.update_event(calendar_id, key, expected_snapshot=snapshot, **changes)
+            return key
+        if snapshot or parsed.values("ATTENDEE") or parsed.values("RECURRENCE-ID"):
+            raise ProtonError("Use the invitation workflow for attendees.")
+        starts = [parsed.lines[i] for i, k in parsed.keys.items() if k == "DTSTART"]
+        ends = [parsed.lines[i] for i, k in parsed.keys.items() if k == "DTEND"]
+        if len(starts) != 1 or len(ends) != 1 or parsed.values("DURATION"):
+            raise ProtonError("Expected one start and end without a duration.")
+        if ("T" in parsed.values("DTSTART")[0]) != ("T" in parsed.values("DTEND")[0]):
+            raise ProtonError("The start and end must use the same date or date-time type.")
+        stack = []
+        allowed = {
+            (): {"VCALENDAR", "VEVENT"},
+            ("VCALENDAR",): {"VEVENT", "VTIMEZONE"},
+            ("VCALENDAR", "VTIMEZONE"): {"STANDARD", "DAYLIGHT"},
+        }
+        for line in filter(None, parsed.lines):
+            head, prop = _head(line)
+            if prop == "BEGIN":
+                component = line[len(head) + 1 :].upper()
+                if component not in allowed.get(tuple(stack), set()):
+                    raise ProtonError("Unsupported calendar component.")
+                stack.append(component)
+            elif prop == "END":
+                stack.pop()
+            elif prop == "METHOD":
+                raise ProtonError("Use the invitation workflow.")
+        try:
+            start, end = (
+                _calendar.ical_to_datetime(line, strict=True) for line in (starts[0], ends[0])
+            )
+        except (KeyError, ValueError, OverflowError) as exc:
+            raise ProtonError("Invalid event time or timezone.") from exc
+        rules = parsed.values("RRULE")
+        if rules:
+            if len(rules) != 1:
+                raise ProtonError("Expected one recurrence rule.")
+            _calendar.validate_rule(rules[0], start)
+        if end.timestamp() <= start.timestamp():
+            raise ProtonError("Invalid event range.")
+        title = _calendar._unescape((parsed.values("SUMMARY") or [""])[0])
+        return self._create_event(
+            calendar_id, summary=title, start=start, end=end, source_card=parsed
+        )["id"]
 
     # -- drive (read) -----------------------------------------------------
 

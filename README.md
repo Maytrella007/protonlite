@@ -88,6 +88,9 @@ event = client.create_event(cal_id, summary="Demo",
 for ev in client.list_events(cal_id, start=int(begins.timestamp()) - 3600,
                              end=int(begins.timestamp()) + 86400):
     print(dt.datetime.fromtimestamp(ev.start, dt.timezone.utc), ev.title)
+# Edit a reviewed event while preserving the rest of its iCalendar properties.
+current, snapshot = client.review_event(cal_id, event["id"])
+client.update_event(cal_id, event["id"], summary="New title", expected_snapshot=snapshot)
 client.delete_event(cal_id, event["id"])
 
 # --- Contacts ---------------------------------------------------------------
@@ -116,6 +119,30 @@ protonlite unread
 protonlite read <message-id>
 protonlite send --to friend@example.com --subject "Hi" --body "Hello"
 ```
+
+### Recurring events and iCalendar
+
+For a standalone series, pass an `rrule` and aware datetimes to `create_event`.
+Use `ZoneInfo` to keep the meeting at the same local hour across daylight saving.
+
+```python
+from zoneinfo import ZoneInfo
+
+start = dt.datetime(2027, 3, 1, 9, tzinfo=ZoneInfo("Europe/Paris"))
+client.create_event(cal_id, summary="Planning", start=start,
+                    end=start + dt.timedelta(hours=1), rrule="FREQ=WEEKLY;COUNT=8")
+```
+
+`read_ical(cal_id, event_id)` returns plaintext iCalendar and a snapshot.
+`save_ical(cal_id, text, event_id, snapshot)` accepts edits to the summary, location
+and description values. Keep their property parameters unchanged.
+`save_ical(cal_id, text)` creates one standalone event. Use named
+time zones from the system database. Custom time zone definitions and invitation
+workflows are outside this import path.
+
+`update_event` refuses to move all-day events and series. Pass `expected_snapshot`
+to it or `delete_event` to check for changes since review. A concurrent edit can
+still occur between the final read and the write.
 
 ## Signing in
 
