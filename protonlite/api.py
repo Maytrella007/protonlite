@@ -14,7 +14,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
+import stat
+import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -94,24 +98,52 @@ class Session:
         )
 
 
+def _gpg(target: Path, data: bytes, encrypt: bool) -> bytes:
+    # Explicit recipient avoids re-encrypting a refreshed session to a different default key.
+    fingerprint = target.stem.rsplit(".", 1)[-1]
+    if not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", fingerprint):
+        raise ValueError("Use session.<full owner key fingerprint>.gpg")
+    args = ["gpg", "--no-options", "--batch", "--no-tty", "--output", "-"]
+    args += ["--recipient", fingerprint, "--encrypt"] if encrypt else ["--decrypt"]
+    result = subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            timeout=60, check=True)
+    if not result.stdout:
+        raise SessionExpired("Unable to open the protected session.")
+    return result.stdout
+
+
 def write_session(session: Session, path: str | os.PathLike[str]) -> None:
-    """Write the session with 0600 permissions, replacing any previous file atomically."""
+    """Write atomically. A .gpg target never persists plaintext, including during refresh."""
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(target.suffix + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    data = session.to_json().encode()
+    if target.suffix.lower() == ".gpg":
+        data = _gpg(target, data, True)
+    fd, tmp = tempfile.mkstemp(dir=target.parent)
     try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(session.to_json())
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    os.replace(tmp, target)
-    os.chmod(target, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def read_session(path: str | os.PathLike[str]) -> Session:
-    return Session.from_json(Path(path).read_text())
+    target = Path(path)
+    if target.is_symlink():
+        raise SessionExpired("Use a private owner-only session file.")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(target, flags), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or (os.name == "posix" and
+                (info.st_mode & 0o077 or info.st_uid != os.getuid())):
+            raise SessionExpired("Use a private owner-only session file.")
+        data = handle.read()
+    if target.suffix.lower() == ".gpg":
+        data = _gpg(target, data, False)
+    return Session.from_json(data.decode())
 
 
 def _offered_method(methods: list[str]) -> str:
