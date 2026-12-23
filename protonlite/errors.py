@@ -7,6 +7,14 @@ class ProtonError(Exception):
     """Base class for everything this package raises."""
 
 
+class ContactCreateError(ProtonError):
+    """A single create did not return a confirmed Proton contact ID."""
+
+    def __init__(self, code=None):
+        self.code = code if type(code) is int and 0 <= code <= 999999 else None
+        super().__init__("Unconfirmed contact creation. Inspect inventory before retrying.")
+
+
 class AuthError(ProtonError):
     """The credentials were rejected."""
 
@@ -49,7 +57,8 @@ class SessionExpired(ProtonError):
 class APIError(ProtonError):
     """The API answered with an error payload."""
 
-    def __init__(self, status: int, code: int | None, message: str) -> None:
+    def __init__(self, status: int, code: int | None, message: str, *, retry_after=None) -> None:
+        self.retry_after = retry_after
         super().__init__(f"HTTP {status} (code {code}): {message}")
         self.status = status
         self.code = code
@@ -82,3 +91,17 @@ class MailboxPasswordRequired(ProtonError):
     derives the passphrase that unlocks the keys, so without it nothing can be
     decrypted and no session is worth saving.
     """
+
+
+class ContactBatchError(ProtonError):
+    """The number of complete successful requests is a lower bound, not a write count."""
+
+    def __init__(self, cause, acknowledged, total):
+        super().__init__("Contact group incomplete. Verify inventory before resuming.")
+        self.retry_after = getattr(cause, "retry_after", None)
+        self.failure = type(cause).__name__
+        self.status = getattr(cause, "status", None)
+        self.code = getattr(cause, "code", None)
+        self.acknowledged = acknowledged
+        self.total = total
+        self.unconfirmed = []

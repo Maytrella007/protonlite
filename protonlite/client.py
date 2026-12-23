@@ -1131,6 +1131,105 @@ class ProtonMail:
         self.api.put(f"/contacts/v4/contacts/{contact_id}", json_body={"Cards": cards})
         return contact_id
 
+    def export_vcards(self, rows):
+        """Share lazy key unlocks only within one bounded export page."""
+        from contextlib import ExitStack, nullcontext
+        from .vcard import merged_vcard
+
+        if not isinstance(rows, list) or len(rows) > 50:
+            raise ValueError("Invalid export page.")
+        with ExitStack() as stack:
+            keys = {}
+
+            def opener(bundle):
+                if bundle not in keys:
+                    keys[bundle] = stack.enter_context(crypto.unlocked(bundle))
+                return nullcontext(keys[bundle])
+
+            return [merged_vcard(row, self._user_keys, opener=opener) for row in rows]
+
+    def create_vcards(self, vcards):
+        """Create a bounded batch, never overwriting or retrying a partial response."""
+        import time
+        from .vcard import split_vcard
+        from .contacts import make_cards
+
+        if (not isinstance(vcards, list) or not 1 <= len(vcards) <= 100
+                or any(not isinstance(v, str) for v in vcards)
+                or sum(len(v.encode()) for v in vcards) > 2 * 1024 * 1024):
+            raise ValueError("Invalid contact batch.")
+        parts = [split_vcard(v) for v in vcards]
+        if len({uid for uid, _, _ in parts}) != len(parts):
+            raise ValueError("Duplicate UID in contact batch.")
+        bundle = self._user_keys()[0]
+        # Close the signing context before HTTP, including any rate-limit wait.
+        with crypto.unlocked(bundle) as signer:
+            batch = [make_cards(public, private, bundle, signer=signer)
+                     for _, public, private in parts]
+        # Only the bounded POSTs overlap, after all signing is complete.
+        from concurrent.futures import ThreadPoolExecutor, wait as wait_for_posts
+        from .errors import ContactCreateError
+
+        chunks = [batch[i:i + 10] for i in range(0, len(batch), 10)]
+        wait = getattr(self, "_next_contact_group", 0) - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        self._next_contact_group = time.monotonic() + len(chunks) / 9
+        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+            # Join every in-flight write before returning, including on failure.
+            jobs = [pool.submit(self._post_contacts, chunk, contact_import=True)
+                    for chunk in chunks]
+            wait_for_posts(jobs)
+        # All submitted jobs have finished. Keep positive acknowledgements even
+        # when a different request timed out. No failed request is replayed here.
+        failures = {}
+        owners = {}
+        ids = []
+        for position, job in enumerate(jobs, 1):
+            if (failure := job.exception()) is not None:
+                failures[position] = failure
+                continue
+            for ident in job.result():
+                # A repeated ID makes both requests ambiguous, even if each
+                # response appeared complete on its own.
+                if ident in owners:
+                    failures[position] = failures[owners[ident]] = ContactCreateError()
+                owners[ident] = position
+                ids.append(ident)
+        if failures:
+            from .errors import ContactBatchError
+
+            def priority(error):
+                # Never mask a permanent rejection with a concurrent timeout.
+                if getattr(error, "status", None) == 429:
+                    delay = getattr(error, "retry_after", None)
+                    return (1, delay) if delay is not None else (2, 0)
+                if type(error).__name__ in {"ReadTimeout", "ConnectTimeout", "ConnectionError"}:
+                    return (0, 0)
+                return (3, 0)
+
+            cause = max(failures.values(), key=priority)
+            error = ContactBatchError(cause, len(jobs) - len(failures), len(jobs))
+            # One-based positions only. The importer must never replay a chunk
+            # acknowledged by Proton even if the next inventory is stale.
+            error.unconfirmed = sorted(failures)
+            raise error from None
+        return ids
+
+    def _post_contacts(self, batch, *, contact_import=False):
+        from .vcard import created_contact_ids
+
+        body = {"Contacts": [{"Cards": cards} for cards in batch], "Overwrite": 0, "Labels": 0}
+        if contact_import:
+            body["Import"] = 1
+        result = self.api.post(
+            "/contacts/v4/contacts",
+            json_body=body,
+            accept_multiple=True,
+            **({"contact_import": True} if contact_import else {}),
+        )
+        return created_contact_ids(result, len(batch))
+
     def delete_contacts(self, contact_ids: Iterable[str]) -> int:
         """Delete contacts for good. Proton keeps no trash for contacts."""
         ids = [i for i in contact_ids if i]

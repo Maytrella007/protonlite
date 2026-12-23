@@ -54,7 +54,7 @@ def unlocked(bundle: KeyBundle) -> Iterator["pgpy.PGPKey"]:
 
 
 def decrypt_text(
-    armored_message: str, bundles: Iterable[KeyBundle], *, textual: bool = False
+    armored_message: str, bundles: Iterable[KeyBundle], *, textual: bool = False, opener=None
 ) -> str:
     """Decrypt an armored message with the first key that can open it.
 
@@ -69,7 +69,7 @@ def decrypt_text(
     failures: list[str] = []
     for bundle in bundles:
         try:
-            with unlocked(bundle) as key:
+            with (opener or unlocked)(bundle) as key:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     decrypted = key.decrypt(message)
