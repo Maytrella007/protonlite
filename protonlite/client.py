@@ -1048,8 +1048,40 @@ class ProtonMail:
 
     # -- contacts (read) --------------------------------------------------
 
+    def list_contact_ids(self) -> list[str]:
+        """List every contact once, including contacts with no email address.
+
+        This reads the contact index without downloading individual vCards.
+        Use get_contact(id) for details. If pagination is inconsistent, raise
+        ProtonError rather than returning an incomplete address book.
+        """
+        size = 500
+        ids: dict[str, None] = {}
+        total = None
+        page = 0
+        while True:
+            payload = self.api.get(
+                "/contacts/v4/contacts", params={"PageSize": size, "Page": page}
+            )
+            count = payload.get("Total")
+            rows = payload.get("Contacts")
+            if type(count) is not int or count < 0 or not isinstance(rows, list):
+                raise ProtonError("invalid contact index page")
+            if total is None:
+                total = count
+            if count != total or len(rows) != min(size, total - len(ids)):
+                raise ProtonError("contact index changed or page incomplete")
+            for row in rows:
+                ident = row.get("ID") if isinstance(row, dict) else None
+                if not isinstance(ident, str) or not ident or ident in ids:
+                    raise ProtonError("missing or repeated contact ID")
+                ids[ident] = None
+            if len(ids) == total:
+                return list(ids)
+            page += 1
+
     def list_contact_emails(self) -> list[dict[str, str]]:
-        """The account's name/email/contact-id index -- cheap, no decryption."""
+        """One row per email address. Use list_contact_ids() for all contacts."""
         out: list[dict[str, str]] = []
         page = 0
         while True:

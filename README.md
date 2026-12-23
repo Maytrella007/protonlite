@@ -106,6 +106,11 @@ link = drive.share_link("report.pdf")
 print(link["url"])                                # https://drive.proton.me/urls/...#password
 ```
 
+For a complete address book, `client.list_contact_ids()` returns one ID per contact,
+including contacts with only a phone number. Use `client.get_contact(contact_id)` to
+fetch and decrypt a particular card. `list_contact_emails()` returns one row per email
+address, so a single contact can appear more than once or be absent altogether.
+
 ### Command line
 
 A small CLI covers the mail basics:
