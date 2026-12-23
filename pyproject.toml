@@ -39,4 +39,4 @@ Issues = "https://github.com/Maytrella007/protonlite/issues"
 protonlite = "protonlite.cli:main"
 
 [tool.setuptools]
-packages = ["protonlite"]
+packages = ["protonlite", "protonlite_provider"]
