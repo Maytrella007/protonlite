@@ -19,8 +19,9 @@ from . import (
 )
 from .accounts import Account, AccountStore, default_root
 from .api import _CODE_OK, ProtonAPI, Session, read_session, write_session
+from .cardedit import Card, _head, _snapshot, _check_snapshot, identifier
 from .crypto import KeyBundle
-from .errors import MailboxPasswordRequired, ProtonError, SessionExpired
+from .errors import ContactCreateError, MailboxPasswordRequired, ProtonError, SessionExpired
 from .send import SCHEME_CLEAR, SCHEME_INTERNAL, SESSION_KEY_ALGORITHM
 
 # Proton's system labels, by the names a person would use.
@@ -1108,6 +1109,21 @@ class ProtonMail:
         raw = self.api.get(f"/contacts/v4/contacts/{contact_id}")["Contact"]
         return _contacts.read_contact(raw, self._user_keys())
 
+    def review_contact(self, contact_id: str):
+        """Return a strictly decrypted contact and its snapshot."""
+        raw = self.api.get(f"/contacts/v4/contacts/{contact_id}")["Contact"]
+        if raw.get("ID") != contact_id:
+            raise ProtonError("Unexpected contact.")
+        return _contacts.read_contact(raw, self._user_keys(), strict=True), _snapshot(raw)
+
+    def remove_contact(self, contact_id: str, *, expected_snapshot: str) -> bool:
+        """Delete one contact after checking the snapshot from review_contact."""
+        if not expected_snapshot:
+            raise ProtonError("Review the contact first.")
+        raw = self.api.get(f"/contacts/v4/contacts/{contact_id}")["Contact"]
+        _check_snapshot(raw, contact_id, expected_snapshot)
+        return self.delete_contacts([contact_id]) == 1
+
     def create_contact(
         self,
         *,
@@ -1127,16 +1143,7 @@ class ProtonMail:
             name=name, emails=emails, phones=phones, org=org, title=title, note=note
         )
         cards = _contacts.make_cards(signed_vcard, private_vcard, self._user_keys()[0])
-        payload = self.api.post(
-            "/contacts/v4/contacts",
-            json_body={"Contacts": [{"Cards": cards}], "Overwrite": 0, "Labels": 0},
-            accept_multiple=True,
-        )
-        for item in payload.get("Responses", []):
-            created = (item.get("Response") or {}).get("Contact") or {}
-            if created.get("ID"):
-                return created["ID"]
-        raise ProtonError(f"the contact was not created ({payload.get('Responses')})")
+        return self._post_contact(cards)
 
     def update_contact(
         self,
@@ -1148,16 +1155,14 @@ class ProtonMail:
         org: str | None = None,
         title: str | None = None,
         note: str | None = None,
+        expected_snapshot: str = "",
     ) -> str:
         """Edit a contact, keeping fields that are not passed."""
-        current = self.get_contact(contact_id)
-        signed_vcard, private_vcard = _contacts.build_contact_cards(
-            name=current.name if name is None else name,
-            emails=current.emails if emails is None else emails,
-            phones=current.phones if phones is None else phones,
-            org=current.org if org is None else org,
-            title=current.title if title is None else title,
-            note=current.note if note is None else note,
+        raw = self.api.get(f"/contacts/v4/contacts/{contact_id}")["Contact"]
+        _check_snapshot(raw, contact_id, expected_snapshot)
+        signed_vcard, private_vcard = _contacts.edit_cards(
+            raw, self._user_keys(), name=name, emails=emails, phones=phones,
+            org=org, title=title, note=note,
         )
         cards = _contacts.make_cards(signed_vcard, private_vcard, self._user_keys()[0])
         self.api.put(f"/contacts/v4/contacts/{contact_id}", json_body={"Cards": cards})
@@ -1172,6 +1177,176 @@ class ProtonMail:
             "/contacts/v4/contacts/delete", json_body={"IDs": ids}, accept_multiple=True
         )
         return self._batch_ok(payload, len(ids))
+
+    def merge_contacts(self, target, source, target_snapshot, source_snapshot):
+        """Copy distinct addresses, emails, URLs and phones to the target. Keep the source."""
+
+        if not target_snapshot or not source_snapshot or target == source:
+            raise ProtonError("Review two different records.")
+        keys = self._user_keys()
+
+        def load(ident, snapshot):
+            raw = self.api.get(f"/contacts/v4/contacts/{identifier(ident)}")["Contact"]
+            _check_snapshot(raw, ident, snapshot)
+            public, private = _contacts.edit_cards(raw, keys)
+            main = Card(public, "VCARD")
+            uid = main.values("UID")[0]
+            version = (main.values("VERSION") or ["4.0"])[0]
+            private = private or f"BEGIN:VCARD\r\nVERSION:{version}\r\nUID:{uid}\r\nEND:VCARD"
+            return main, Card(private, "VCARD")
+
+        src = load(source, source_snapshot)
+        dest = load(target, target_snapshot)
+        if src[0].values("UID") == dest[0].values("UID"):
+            raise ProtonError("Conflicting contact UIDs.")
+        # A label and its email may be stored in different halves of the card.
+        groups = {}
+        reserved = {
+            line.split(".", 1)[0].casefold() for card in dest for line in card.lines if "." in line
+        }
+        for i, (a, b) in enumerate(zip(dest, src)):
+            if a.values("VERSION") != b.values("VERSION") or any(
+                "group" in [v.casefold() for v in c.values("KIND")] for c in (a, b)
+            ):
+                raise ProtonError("Incompatible cards.")
+            seen = {
+                (key, v.casefold()) for key in ("EMAIL", "TEL", "ADR", "URL") for v in a.values(key)
+            }
+            for index, key in b.keys.items():
+                if key not in {"EMAIL", "TEL", "ADR", "URL"}:
+                    continue
+                if i == 0 and key != "EMAIL":
+                    raise ProtonError("Private field in the signed card.")
+                line = b.lines[index]
+                head, _ = _head(line)
+                pair = (key, line[len(head) + 1 :].casefold())
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                if "." in head.split(";", 1)[0]:
+                    group, line = line.split(".", 1)
+                    group = group.casefold()
+                    if group not in groups:
+                        n = len(groups) + 1
+                        while f"item{n}" in reserved:
+                            n += 1
+                        groups[group] = f"item{n}"
+                        reserved.add(f"item{n}")
+                        for target_card, source_card in zip(dest, src):
+                            for j, prop in source_card.keys.items():
+                                label = source_card.lines[j]
+                                if prop == "X-ABLABEL" and label.casefold().startswith(group + "."):
+                                    target_card.extra.append(
+                                        groups[group] + "." + label.split(".", 1)[1]
+                                    )
+                    line = groups[group] + "." + line
+                a.extra.append(line)
+        if not any(c.extra for c in dest):
+            return False
+        private = dest[1].render() if dest[1].extra or len(dest[1].keys) > 2 else None
+        cards = _contacts.make_cards(dest[0].render(), private, keys[0])
+        self.api.put(f"/contacts/v4/contacts/{target}", json_body={"Cards": cards})
+        return True
+
+    def read_vcard(self, key, *, for_edit=False):
+        """Return a combined vCard and snapshot. Legacy layouts are read-only."""
+        raw = self.api.get(f"/contacts/v4/contacts/{identifier(key)}")["Contact"]
+        if raw.get("ID") != key:
+            raise ProtonError("Different contact.")
+        if for_edit:
+            # Legacy layouts are readable but must never be rewritten implicitly.
+            _, private = _contacts.edit_cards(raw, self._user_keys())
+            if private:
+                card = Card(private, "VCARD")
+                if any(card.values(k) for k in ("EMAIL", "FN", "PRODID")):
+                    raise ProtonError("Cannot move private properties into a signed card.")
+        return _contacts.merged_vcard(raw, self._user_keys), _snapshot(raw)
+
+    def _vcard_parts(self, content, key="", snapshot=""):
+        card = Card(content, "VCARD")
+        if len(card.values("UID")) != 1:
+            raise ProtonError("Expected one contact UID.")
+        uid = card.values("UID")[0]
+        if not uid or not card.values("FN") or card.values("VERSION") not in (["4.0"], ["3.0"]):
+            raise ProtonError("Expected vCard with UID, version and name.")
+        if key:
+            previous, tag = self.read_vcard(key, for_edit=True)
+            if tag != snapshot or Card(previous, "VCARD").values("UID") != [uid]:
+                raise ProtonError("Contact changed.")
+        elif snapshot:
+            raise ProtonError("Missing resource.")
+        if len([l for l in card.lines if l]) != len(card.keys) + 2:
+            raise ProtonError("Nested contact data is unsupported.")
+
+        def part(lines):
+            return "BEGIN:VCARD\r\n" + "\r\n".join(lines) + "\r\nEND:VCARD\r\n"
+
+        public, private = [], []
+        creating_v4 = not key and card.values("VERSION") == ["4.0"]
+        if creating_v4:
+            public.append("VERSION:4.0")
+            private.append("VERSION:4.0")
+            if not card.values("PRODID"):
+                public.append("PRODID:-//protonlite//EN")
+        for i, k in card.keys.items():
+            line = card.lines[i]
+            if k in ("UID", "VERSION"):
+                if creating_v4:
+                    continue
+                public.append(line)
+                private.append(line)
+            elif k in ("PRODID", "FN", "EMAIL"):
+                public.append(line)
+            else:
+                private.append(line)
+        if creating_v4:
+            public.append("UID:" + uid)
+            private.append("UID:" + uid)
+        return uid, part(public), part(private) if len(private) > 2 else None
+
+    def save_vcard(self, content, key="", snapshot=""):
+        """Create a contact or replace a reviewed vCard with the same UID."""
+        _, public, private = self._vcard_parts(content, key, snapshot)
+        cards = _contacts.make_cards(public, private, self._user_keys()[0])
+        if key:
+            self.api.put(f"/contacts/v4/contacts/{identifier(key)}", json_body={"Cards": cards})
+            return key
+        return self._post_contact(cards)
+
+    def _post_contact(self, cards):
+        result = self.api.post(
+            "/contacts/v4/contacts",
+            json_body={"Contacts": [{"Cards": cards}], "Overwrite": 0, "Labels": 0},
+            accept_multiple=True,
+        )
+        # A successful HTTP response can still contain a per-contact rejection.
+        if not isinstance(result, dict):
+            raise ContactCreateError()
+        if result.get("Code") not in (None, 1000, 1001) or result.get("Error"):
+            raise ContactCreateError(result.get("Code"))
+        rows = result.get("Responses")
+        if not isinstance(rows, list) or len(rows) != 1:
+            raise ContactCreateError()
+        return self._created_contact_id(rows[0])
+
+    @staticmethod
+    def _created_contact_id(row):
+        if not isinstance(row, dict):
+            raise ContactCreateError()
+        if row.get("Code") not in (None, 1000) or row.get("Error"):
+            raise ContactCreateError(row.get("Code"))
+        response = row.get("Response")
+        if not isinstance(response, dict):
+            raise ContactCreateError(row.get("Code"))
+        if response.get("Code") not in (None, 1000) or response.get("Error"):
+            raise ContactCreateError(response.get("Code"))
+        contact = response.get("Contact")
+        if not isinstance(contact, dict):
+            raise ContactCreateError()
+        try:
+            return identifier(contact.get("ID"))
+        except ProtonError:
+            raise ContactCreateError() from None
 
     # -- attachments ------------------------------------------------------
 

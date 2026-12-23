@@ -7,6 +7,14 @@ class ProtonError(Exception):
     """Base class for everything this package raises."""
 
 
+class ContactCreateError(ProtonError):
+    """A single create did not return a confirmed Proton contact ID."""
+
+    def __init__(self, code=None):
+        self.code = code if type(code) is int and 0 <= code <= 999999 else None
+        super().__init__("Unconfirmed contact creation. Inspect inventory before retrying.")
+
+
 class AuthError(ProtonError):
     """The credentials were rejected."""
 

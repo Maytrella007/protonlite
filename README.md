@@ -106,10 +106,30 @@ link = drive.share_link("report.pdf")
 print(link["url"])                                # https://drive.proton.me/urls/...#password
 ```
 
+### Contact edits
+
 For a complete address book, `client.list_contact_ids()` returns one ID per contact,
 including contacts with only a phone number. Use `client.get_contact(contact_id)` to
 fetch and decrypt a particular card. `list_contact_emails()` returns one row per email
 address, so a single contact can appear more than once or be absent altogether.
+
+Use a snapshot when updating a contact you have reviewed. The client reads the
+record again before writing. A change after that read can still race the write.
+
+```python
+person, snapshot = client.review_contact(contact_id)
+client.update_contact(contact_id, note="Met at the workshop", expected_snapshot=snapshot)
+```
+
+An edit keeps the UID and untouched properties, including labels and custom fields.
+For full replacements, `read_vcard(cid)` returns the combined plaintext card and
+snapshot. Pass the edited card, ID and snapshot to `save_vcard(card, cid, snapshot)`.
+Calling `save_vcard(card)` creates a new contact. Some legacy cards are read-only.
+If creation raises `ContactCreateError`, check the address book before retrying.
+
+`merge_contacts(target, source, target_snapshot, source_snapshot)` copies distinct
+emails, phone numbers, addresses and URLs into the target. It keeps the source.
+`remove_contact(cid, expected_snapshot=snapshot)` permanently deletes a reviewed contact.
 
 ### Command line
 

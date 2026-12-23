@@ -168,7 +168,7 @@ def make_cards(signed_vcard: str, private_vcard: str | None, user_bundle) -> lis
     return cards
 
 
-def read_contact(raw: dict, user_bundles) -> Contact:
+def read_contact(raw: dict, user_bundles, *, strict=False) -> Contact:
     """Decrypt a contact's cards and merge the vCard fields into one Contact."""
     user_bundles = list(user_bundles)
     contact = Contact(id=raw.get("ID", ""), name=raw.get("Name", ""))
@@ -178,6 +178,8 @@ def read_contact(raw: dict, user_bundles) -> Contact:
             try:
                 data = crypto.decrypt_text(data, user_bundles, textual=True)
             except ProtonError:
+                if strict:
+                    raise
                 continue
         fields = parse_vcard(data)
         if fields.get("name"):
@@ -192,3 +194,79 @@ def read_contact(raw: dict, user_bundles) -> Contact:
             if fields.get(attr):
                 setattr(contact, attr, fields[attr])
     return contact
+
+
+def merged_vcard(raw, user_keys):
+    """Read signed and legacy cards without imposing the writer's layout."""
+    import hashlib
+    from .cardedit import Card
+
+    parts = []
+    uids = set()
+    for row in raw["Cards"]:
+        kind = row["Type"]
+        data = row["Data"]
+        if kind in (_CARD_ENCRYPTED, _CARD_ENCRYPTED_SIGNED):
+            data = crypto.decrypt_text(data, user_keys(), textual=True)
+        elif kind not in (0, 2):
+            raise ProtonError("Unknown contact card type.")
+        card = Card(data, "VCARD")
+        if sum(bool(line) for line in card.lines) != len(card.keys) + 2:
+            raise ProtonError("Nested contact data is unsupported.")
+        uids.update(filter(None, card.values("UID")))
+        parts.append(card)
+    if not parts or len(uids) > 1:
+        raise ProtonError("Missing cards or conflicting contact UIDs.")
+    # Auto-saved contacts can lack a UID. Keep it stable without exposing the API ID.
+    uid = next(iter(uids), None) or "proton-" + hashlib.sha256(raw["ID"].encode()).hexdigest()
+    result = Card("BEGIN:VCARD\r\nEND:VCARD", "VCARD")
+    version = next((v for c in parts for v in c.values("VERSION")), "4.0")
+    result.extra = ["VERSION:" + version, "UID:" + uid]
+    for card in parts:
+        result.extra.extend(
+            card.lines[i] for i, key in card.keys.items() if key not in ("VERSION", "UID")
+        )
+    if not any(c.values("FN") for c in parts) and raw.get("Name"):
+        result.extra.append("FN:" + _escape(raw["Name"].replace("\r", "")))
+    return result.render()
+
+
+def edit_cards(
+    raw, bundles, *, name=None, emails=None, phones=None, org=None, title=None, note=None
+):
+    """Patch existing signed and private cards. Never put a private field in the public card."""
+    from .cardedit import Card
+
+    cards = {}
+    for row in raw["Cards"]:
+        kind = row["Type"]
+        if kind not in (2, 3) or kind in cards:
+            raise ProtonError("Unsupported or ambiguous card layout.")
+        data = row["Data"]
+        if kind == 3:
+            data = crypto.decrypt_text(data, bundles, textual=True)
+        cards[kind] = Card(data, "VCARD")
+    if 2 not in cards or len(cards[2].values("UID")) != 1:
+        raise ProtonError("Missing signed contact UID.")
+    uid = cards[2].values("UID")[0]
+    if not uid or (3 in cards and cards[3].values("UID") != [uid]):
+        raise ProtonError("Conflicting contact UIDs.")
+    if 3 not in cards and any((phones, org, title, note)):
+        version = (cards[2].values("VERSION") or ["4.0"])[0]
+        cards[3] = Card(f"BEGIN:VCARD\r\nVERSION:{version}\r\nUID:{uid}\r\nEND:VCARD", "VCARD")
+    for key, values, kind in [
+        ("FN", name, 2),
+        ("EMAIL", emails, 2),
+        ("TEL", phones, 3),
+        ("ORG", org, 3),
+        ("TITLE", title, 3),
+        ("NOTE", note, 3),
+    ]:
+        if values is None:
+            continue
+        if any(c.values(key) for k, c in cards.items() if k != kind):
+            raise ProtonError("Unexpected property placement. Refusing a lossy edit.")
+        if kind in cards:
+            items = values if isinstance(values, list) else [values]
+            cards[kind].set(key, [_escape(v) for v in items if v])
+    return cards[2].render(), cards[3].render() if 3 in cards else None
