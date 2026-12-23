@@ -26,6 +26,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+simplelogin = ["httpx>=0.27,<1"]
 # The MCP server moved to its own package, protonlite-mcp, so it can be
 # installed and released on its own. This extra is kept as an alias of it:
 # pip install "protonlite[mcp]" and pip install protonlite-mcp are the same.
