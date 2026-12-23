@@ -297,3 +297,73 @@ def test_email_merge_keeps_its_private_label_and_avoids_group_collisions():
     public, private = make.call_args.args[:2]
     assert "item2.EMAIL:x@example.org" in public and "Work" not in public
     assert "item2.X-ABLabel:Work" in private and "item1.TEL:123" in private
+
+
+def test_removing_first_email_preserves_remaining_email_parameters():
+    public = (
+        "BEGIN:VCARD\nVERSION:4.0\nUID:u\nFN:Person\n"
+        "item1.EMAIL;TYPE=home:old@example.org\n"
+        'item2.EMAIL;TYPE=work;X-LABEL="hours:9":keep@example.org\nEND:VCARD'
+    )
+    raw = {"Cards": [{"Type": 2, "Data": public}]}
+    signed, _ = contacts.edit_cards(raw, [], emails=["keep@example.org"])
+    assert 'item2.EMAIL;TYPE=work;X-LABEL="hours:9":keep@example.org' in signed
+    assert "old@example.org" not in signed
+    assert contacts.parse_vcard(public)["emails"] == ["old@example.org", "keep@example.org"]
+
+
+def test_ambiguous_scalar_update_does_not_drop_other_names():
+    public = "BEGIN:VCARD\nVERSION:4.0\nUID:u\nFN:Alex\nFN;LANGUAGE=fr:Alexis\nEND:VCARD"
+    client = ProtonMail(Mock())
+    client._user_keys = Mock(return_value=[object()])
+    client.api.get.return_value = {"Contact": {"ID": "u", "Cards": [{"Type": 2, "Data": public}]}}
+    with pytest.raises(ProtonError, match="Ambiguous"):
+        client.update_contact("u", name="Alexander")
+    client.api.put.assert_not_called()
+
+
+def test_incomplete_delete_is_not_confirmed():
+    client = ProtonMail(Mock())
+    original = {"ID": "u", "Cards": []}
+    client.api.get.return_value = {"Contact": original}
+    client.api.put.return_value = {"Code": 1001, "Responses": []}
+    assert not client.remove_contact("u", expected_snapshot=_snapshot(original))
+
+
+def test_urls_with_case_sensitive_paths_are_distinct_on_merge():
+    client = ProtonMail(Mock())
+    client._user_keys = Mock(return_value=[object()])
+
+    def record(key):
+        return {
+            "ID": key,
+            "Cards": [
+                {"Type": 2, "Data": f"BEGIN:VCARD\nVERSION:4.0\nUID:{key}\nFN:Person\nEND:VCARD"},
+                {
+                    "Type": 3,
+                    "Data": f"BEGIN:VCARD\nVERSION:4.0\nUID:{key}\nURL:https://example.org/{key}\nEND:VCARD",
+                },
+            ],
+        }
+
+    a, b = record("foo"), record("Foo")
+    client.api.get.side_effect = [{"Contact": b}, {"Contact": a}]
+    with (
+        patch.object(contacts.crypto, "decrypt_text", side_effect=lambda data, *a, **kw: data),
+        patch.object(contacts, "make_cards", return_value=[]) as make,
+    ):
+        assert client.merge_contacts("foo", "Foo", _snapshot(a), _snapshot(b))
+    assert make.call_args.args[1].count("URL:https://example.org/") == 2
+
+
+def test_prepend_email_keeps_group_on_original_address():
+    raw = {
+        "Cards": [
+            {
+                "Type": 2,
+                "Data": "BEGIN:VCARD\nVERSION:4.0\nUID:c\nitem1.EMAIL:old@example.org\nEND:VCARD",
+            }
+        ]
+    }
+    public, _ = contacts.edit_cards(raw, [], emails=["new@example.org", "old@example.org"])
+    assert "\r\nEMAIL:new@example.org\r\nitem1.EMAIL:old@example.org\r\n" in public

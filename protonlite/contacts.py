@@ -15,6 +15,7 @@ import warnings
 from dataclasses import dataclass, field
 
 from . import crypto, send as _send
+from .cardedit import Card, _head
 from .errors import ProtonError
 
 with warnings.catch_warnings():
@@ -70,10 +71,11 @@ def parse_vcard(vcard: str) -> dict:
     for line in _unfold(vcard):
         if ":" not in line or line.startswith("BEGIN") or line.startswith("END"):
             continue
-        name, value = line.split(":", 1)
-        # strip an "itemN." group prefix and any ;parameters
-        key = name.split(";", 1)[0].split(".")[-1].upper()
-        value = _unescape(value.strip())
+        try:
+            head, key = _head(line)
+        except ProtonError:
+            continue  # best-effort reads tolerate a malformed parameter
+        value = _unescape(line[len(head) + 1:].strip())
         if not value:
             continue
         if key == "FN":
@@ -196,12 +198,40 @@ def read_contact(raw: dict, user_bundles, *, strict=False) -> Contact:
     return contact
 
 
+def _set_entries(card, key, values):
+    """Keep group names and parameters attached to retained emails and phones."""
+    from collections import defaultdict, deque
+
+    indices = [i for i, prop in card.keys.items() if prop == key]
+    lines = [card.lines[i] for i in indices]
+    # Match unchanged entries before assigning spare slots to new values.
+    # Otherwise deleting the first email gives the second email its label.
+    slots = defaultdict(deque)
+    for pos, value in enumerate(card.values(key)):
+        slots[_unescape(value)].append(pos)
+    matches = [slots[v].popleft() if slots[v] else None for v in values]
+    used = set(matches)
+    spare = (line for pos, line in enumerate(lines) if pos not in used)
+    for pos, match in enumerate(matches):
+        if match is not None:
+            line = lines[match]
+        else:
+            head, _ = _head(next(spare, key + ":"))
+            line = f"{head}:{_escape(values[pos])}"
+            if any(ch in line for ch in ("\r", "\n", "\0")):
+                raise ProtonError("Invalid property value.")
+        if pos < len(indices):
+            card.lines[indices[pos]] = line
+        else:
+            card.extra.append(line)
+    for index in indices[len(values) :]:
+        card.lines[index] = ""
+
+
 def edit_cards(
     raw, bundles, *, name=None, emails=None, phones=None, org=None, title=None, note=None
 ):
     """Patch existing signed and private cards. Never put a private field in the public card."""
-    from .cardedit import Card
-
     cards = {}
     for row in raw["Cards"]:
         kind = row["Type"]
@@ -232,6 +262,14 @@ def edit_cards(
         if any(c.values(key) for k, c in cards.items() if k != kind):
             raise ProtonError("Unexpected property placement. Refusing a lossy edit.")
         if kind in cards:
-            items = values if isinstance(values, list) else [values]
-            cards[kind].set(key, [_escape(v) for v in items if v])
+            if key in ("EMAIL", "TEL"):
+                if not isinstance(values, (list, tuple)) or any(
+                    not isinstance(v, str) for v in values
+                ):
+                    raise ProtonError("Expected a list of contact values.")
+                _set_entries(cards[kind], key, [v for v in values if v])
+            elif len(cards[kind].values(key)) > 1:
+                raise ProtonError("Ambiguous property. Edit the full vCard instead.")
+            else:
+                cards[kind].set(key, [_escape(values)] if values else [])
     return cards[2].render(), cards[3].render() if 3 in cards else None

@@ -21,7 +21,7 @@ from .accounts import Account, AccountStore, default_root
 from .api import _CODE_OK, ProtonAPI, Session, read_session, write_session
 from .cardedit import Card, _head, _snapshot, _check_snapshot, identifier
 from .crypto import KeyBundle
-from .errors import ContactCreateError, MailboxPasswordRequired, ProtonError, SessionExpired
+from .errors import MailboxPasswordRequired, ProtonError, SessionExpired
 from .send import SCHEME_CLEAR, SCHEME_INTERNAL, SESSION_KEY_ALGORITHM
 
 # Proton's system labels, by the names a person would use.
@@ -1176,7 +1176,9 @@ class ProtonMail:
         payload = self.api.put(
             "/contacts/v4/contacts/delete", json_body={"IDs": ids}, accept_multiple=True
         )
-        return self._batch_ok(payload, len(ids))
+        # A multi-status result needs an acknowledgement for each successful ID.
+        fallback = len(ids) if payload.get("Code") == _CODE_OK and "Responses" not in payload else 0
+        return self._batch_ok(payload, fallback)
 
     def merge_contacts(self, target, source, target_snapshot, source_snapshot):
         """Copy distinct addresses, emails, URLs and phones to the target. Keep the source."""
@@ -1204,13 +1206,18 @@ class ProtonMail:
         reserved = {
             line.split(".", 1)[0].casefold() for card in dest for line in card.lines if "." in line
         }
+
+        def identity(key, value):
+            # URL paths and queries can be case-sensitive.
+            return key, value if key == "URL" else value.casefold()
+
         for i, (a, b) in enumerate(zip(dest, src)):
             if a.values("VERSION") != b.values("VERSION") or any(
                 "group" in [v.casefold() for v in c.values("KIND")] for c in (a, b)
             ):
                 raise ProtonError("Incompatible cards.")
             seen = {
-                (key, v.casefold()) for key in ("EMAIL", "TEL", "ADR", "URL") for v in a.values(key)
+                identity(key, v) for key in ("EMAIL", "TEL", "ADR", "URL") for v in a.values(key)
             }
             for index, key in b.keys.items():
                 if key not in {"EMAIL", "TEL", "ADR", "URL"}:
@@ -1219,7 +1226,7 @@ class ProtonMail:
                     raise ProtonError("Private field in the signed card.")
                 line = b.lines[index]
                 head, _ = _head(line)
-                pair = (key, line[len(head) + 1 :].casefold())
+                pair = identity(key, line[len(head) + 1 :])
                 if pair in seen:
                     continue
                 seen.add(pair)
@@ -1282,22 +1289,14 @@ class ProtonMail:
         return self._post_contact(cards)
 
     def _post_contact(self, cards):
+        from .vcard import created_contact_ids
+
         result = self.api.post(
             "/contacts/v4/contacts",
             json_body={"Contacts": [{"Cards": cards}], "Overwrite": 0, "Labels": 0},
             accept_multiple=True,
         )
-        # A successful HTTP response can still contain a per-contact rejection.
-        if not isinstance(result, dict):
-            raise ContactCreateError()
-        if result.get("Code") not in (None, 1000, 1001) or result.get("Error"):
-            raise ContactCreateError(result.get("Code"))
-        rows = result.get("Responses")
-        if not isinstance(rows, list) or len(rows) != 1:
-            raise ContactCreateError()
-        from .vcard import created_contact_id
-
-        return created_contact_id(rows[0])
+        return created_contact_ids(result, 1)[0]
 
     # -- attachments ------------------------------------------------------
 
