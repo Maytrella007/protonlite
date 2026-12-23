@@ -30,7 +30,7 @@ import requests
 from urllib.parse import urlsplit
 
 from . import calendar as _calendar, crypto, send as _send, srp as _srp
-from .api import _CODE_OK
+from ._records import batch_success, identifier
 from .crypto import KeyBundle
 from .errors import ProtonError
 
@@ -62,7 +62,7 @@ def _block_url(url: str) -> str:
 
 
 class DriveReader:
-    """A path-based view of one account's Proton Drive, resolved by path."""
+    """A path-based view of one account's Proton Drive."""
 
     def __init__(self, client) -> None:
         self.client = client
@@ -212,10 +212,7 @@ class DriveReader:
             json_body={"LinkIDs": [child["LinkID"]]},
             accept_multiple=True,
         )
-        if not any(
-            (i.get("Response") or {}).get("Code") == _CODE_OK for i in payload.get("Responses", [])
-        ):
-            raise ProtonError(f"the item was not trashed ({payload.get('Responses')})")
+        batch_success(payload, 1)
         return path.strip("/").split("/")[-1]
 
     def _rewrap_passphrase(self, old_armored: str, old_parent: KeyBundle, new_parent_key_armored: str) -> str:
@@ -238,7 +235,6 @@ class DriveReader:
 
     def delete_child(self, path, *, expected_link, expected_revision):
         """Permanently delete only the reviewed child, including its contents for a folder."""
-        from ._records import identifier, batch_success
         share, parent, _, child = self._resolve_parent_child(path)
         self._check_file(child, identifier(expected_link), identifier(expected_revision))
         result = self.api.post(f"/drive/shares/{identifier(share)}/folders/{identifier(parent['LinkID'])}/delete_multiple",
@@ -265,9 +261,10 @@ class DriveReader:
             ),
             "NameSignatureEmail": email,
         }
-        self.api.put(
+        result = self.api.put(
             f"/drive/shares/{share_id}/links/{child['LinkID']}/move", json_body=req, accept_multiple=True
         )
+        batch_success(result, 1)
         return child["LinkID"]
 
     def rename(self, path: str, new_name: str, *, expected_link="", expected_revision="") -> str:
@@ -282,9 +279,10 @@ class DriveReader:
             "NameSignatureEmail": email,
             "OriginalHash": child.get("Hash", ""),
         }
-        self.api.put(
+        result = self.api.put(
             f"/drive/shares/{share_id}/links/{child['LinkID']}/rename", json_body=req, accept_multiple=True
         )
+        batch_success(result, 1)
         return child["LinkID"]
 
     def _data_packet(self, plaintext: bytes, session_key: bytes, recipient_armored: str) -> bytes:
@@ -474,10 +472,16 @@ class DriveReader:
                 f"/drive/shares/{share_id}/files/{link['LinkID']}/revisions/{revision_id}",
                 params={"FromBlockIndex": from_index, "PageSize": _BLOCK_PAGE},
             )
-            blocks = sorted(
-                (revision.get("Revision") or revision).get("Blocks", []),
-                key=lambda b: b["Index"],
-            )
+            page = revision.get("Revision", revision)
+            if not isinstance(page, dict) or page.get("ID", revision_id) != revision_id:
+                raise ProtonError("Unexpected Drive revision.")
+            blocks = page.get("Blocks")
+            if not isinstance(blocks, list) or any(
+                not isinstance(block, dict) or type(block.get("Index")) is not int
+                for block in blocks
+            ):
+                raise ProtonError("Invalid Drive block list.")
+            blocks = sorted(blocks, key=lambda b: b["Index"])
             if not blocks:
                 break
             for block in blocks:
@@ -502,7 +506,6 @@ class DriveReader:
                 data.extend(part)
             if len(blocks) < _BLOCK_PAGE:
                 break
-            from_index = blocks[-1]["Index"] + 1
         return name, link.get("MIMEType", ""), bytes(data)
 
     # -- public share links -----------------------------------------------
