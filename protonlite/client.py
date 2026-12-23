@@ -1159,8 +1159,11 @@ class ProtonMail:
     ) -> tuple[str, str, bytes]:
         """Download and decrypt one attachment. Returns (name, mime, bytes)."""
         raw = self.api.get(f"/mail/v4/messages/{message_id}")["Message"]
-        if required_label is not None and required_label not in raw.get("LabelIDs", []):
-            raise ProtonError("Message no longer in selected folder.")
+        if required_label is not None:
+            if raw.get("ID") != message_id:
+                raise ProtonError("Unexpected message returned for attachment.")
+            if required_label not in raw.get("LabelIDs", []):
+                raise ProtonError("Message no longer in selected folder.")
         atts = raw.get("Attachments") or []
         if not atts:
             raise ProtonError("that message has no attachments")
@@ -1419,8 +1422,11 @@ class ProtonMail:
             draft_body["ParentID"] = parent_id
             draft_body["Action"] = 1 if reply_all else 0
         draft = self.api.post("/mail/v4/messages", json_body=draft_body)["Message"]
-        self._upload_draft_attachments(draft, address, signer, attachments)
-        return MessageSummary.from_api(draft)
+        uploaded = self._upload_draft_attachments(draft, address, signer, attachments)
+        summary = MessageSummary.from_api(draft)
+        # The draft response predates the separate attachment uploads.
+        summary.num_attachments += len(uploaded)
+        return summary
 
     def unread_count(self, label: str = "inbox") -> int:
         label_id = SYSTEM_LABELS.get(label, label)
