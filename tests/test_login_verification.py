@@ -133,3 +133,106 @@ def test_a_deadline_still_in_hand_signs_in(make_server, tmp_path):
     server = make_server(bind_tokens=True, expires_in=600)
     _sign_in(server, tmp_path)
     assert server.accepted == ["tok-1"]
+
+
+@pytest.mark.parametrize("enabled", [0, 1, 3])
+def test_verification_scoped_to_auth_and_user_lookup(make_server, tmp_path, enabled):
+    server = make_server(bind_tokens=True)
+    original = server.handle
+    sequence = []
+
+    def handle(session, method, url, kwargs):
+        path = url.split("/api", 1)[1]
+        sequence.append(path)
+        headers = {**session.headers, **kwargs["headers"]}
+        if (method, path) == AUTH:
+            assert kwargs["allow_redirects"] is False
+        if path == "/core/v4/users":
+            assert headers["x-pm-human-verification-token"] == "tok-1"
+            assert headers["x-pm-human-verification-token-type"] == "captcha"
+            assert kwargs["allow_redirects"] is False
+        elif (method, path) != AUTH:
+            assert "x-pm-human-verification-token" not in headers
+            assert "x-pm-human-verification-token-type" not in headers
+        if path == "/core/v4/keys/salts":
+            assert method == "GET"
+            assert kwargs["params"] is None and kwargs["json"] is None
+            assert headers["x-pm-uid"] == "uid"
+            assert headers["Authorization"] == "Bearer access"
+        response = original(session, method, url, kwargs)
+        if (method, path) == AUTH and response.status_code == 200:
+            response.json()["2FA"]["Enabled"] = enabled
+        return response
+
+    server.handle = handle
+
+    def prompt():
+        sequence.append("prompt")
+        return server.totp_code
+
+    _sign_in(server, tmp_path, totp_code="", totp_prompt=prompt)
+    assert sequence == [
+        "/auth/v4/info", "/auth/v4", "/auth/v4",
+        *(["prompt", "/auth/v4/2fa"] if enabled else []),
+        "/core/v4/users", "/core/v4/keys/salts",
+    ]
+
+
+@pytest.mark.parametrize("endpoint", ["/core/v4/users", "/core/v4/keys/salts"])
+@pytest.mark.parametrize("rounds", [1, 2])
+def test_second_challenge_on_authenticated_read(make_server, tmp_path, endpoint, rounds):
+    from protonlite.errors import HumanVerificationRequired
+
+    server = make_server(bind_tokens=True)
+    original = server.handle
+    attempts = []
+    prompts = []
+
+    def prompt(challenge):
+        prompts.append(challenge.token)
+        return challenge.token
+
+    def handle(session, method, url, kwargs):
+        path = url.split("/api", 1)[1]
+        response = original(session, method, url, kwargs)
+        headers = {**session.headers, **kwargs["headers"]}
+        token = headers.get("x-pm-human-verification-token")
+        if path == "/auth/v4" and method == "POST" and response.ok:
+            response.json()["2FA"]["Enabled"] = 0
+        if path != endpoint:
+            assert token != "fresh"
+            return response
+        assert headers["Authorization"] == "Bearer access"
+        assert headers["x-pm-uid"] == "uid"
+        attempts.append(token)
+        if len(attempts) == 1:
+            response.status_code = 422
+            response.json().update(Code=9001, Details={
+                "HumanVerificationToken": "fresh",
+                "HumanVerificationMethods": ["captcha"],
+                "WebUrl": server.web_url("fresh"),
+            })
+        else:
+            assert token == "fresh"
+            assert headers["x-pm-human-verification-token-type"] == "captcha"
+            assert kwargs["allow_redirects"] is False
+        return response
+
+    server.handle = handle
+    args = dict(verification_prompt=prompt, verification_rounds=rounds)
+    first = "tok-1" if endpoint == "/core/v4/users" else None
+    if rounds == 2:
+        client = _sign_in(server, tmp_path, **args)
+        assert attempts == [first, "fresh"]
+        assert prompts == ["tok-1", "fresh"]
+        client.api.get("/core/v4/addresses")
+        assert (tmp_path / "session.json").exists()
+    else:
+        with pytest.raises(HumanVerificationRequired):
+            _sign_in(server, tmp_path, **args)
+        assert prompts == ["tok-1"]
+        assert attempts == [first]
+        assert server.log[-1] == ("DELETE", "/auth/v4")
+        assert not (tmp_path / "session.json").exists()
+    assert server.srp_sessions == 1
+    assert ("POST", "/auth/v4/2fa") not in server.log
