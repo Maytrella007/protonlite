@@ -19,6 +19,7 @@ from . import (
 )
 from .accounts import Account, AccountStore, default_root
 from .api import _CODE_OK, ProtonAPI, Session, read_session, write_session
+from .cardedit import Card, _head, _snapshot, _check_snapshot, identifier
 from .crypto import KeyBundle
 from .errors import MailboxPasswordRequired, ProtonError, SessionExpired
 from .send import SCHEME_CLEAR, SCHEME_INTERNAL, SESSION_KEY_ALGORITHM
@@ -609,6 +610,87 @@ class ProtonMail:
         events = [_calendar.decrypt_event(item, bundle) for item in raw.values()]
         return _calendar.expand_events(events, start, end)[: max(limit, 1)]
 
+    def rsvp_event(self, calendar_id, event_id, attendee, response, expected_snapshot):
+        """Respond for one active address, then confirm the stored participant status."""
+        import time
+        from .invitation import invitation
+
+        status = {"TENTATIVE": 1, "DECLINED": 2, "ACCEPTED": 3}.get(response.upper())
+        if (
+            not expected_snapshot
+            or not status
+            or not any(
+                a["Email"].casefold() == attendee.casefold() and a.get("Status") == 1
+                for a in self.addresses()
+            )
+        ):
+            raise ProtonError("Invalid attendee or reply.")
+        raw = self._raw_event(identifier(calendar_id), identifier(event_id))
+        _check_snapshot(raw, event_id, expected_snapshot)
+        bundle = self._calendar_keyring(calendar_id)
+        current = invitation(raw, bundle, attendee)
+        ident = identifier(current["ID"])
+        if current["Status"] != status:
+            if current.get("Comment"):
+                raise ProtonError(
+                    "Changing a commented reply requires preserving the original comment."
+                )
+            self.api.put(
+                f"/calendar/v1/{calendar_id}/events/{event_id}/attendees/{ident}",
+                json_body={
+                    "Status": status,
+                    "UpdateTime": int(time.time()),
+                    "Comment": None,
+                },
+            )
+            fresh = self._raw_event(calendar_id, event_id)
+            verified = invitation(fresh, bundle, attendee)
+            if (
+                fresh.get("UID") != raw.get("UID")
+                or fresh.get("ID") != event_id
+                or verified["ID"] != ident
+                or verified["Status"] != status
+            ):
+                raise ProtonError("Response not confirmed. Inspect the event.")
+        return response.upper()
+
+    def busy_slots(self, address, start, end):
+        """Return clipped busy intervals in epoch seconds for an accessible schedule."""
+        from urllib.parse import quote
+
+        if not 0 < end - start <= 31 * 86400:
+            raise ProtonError("Unsupported time window.")
+        slots = set()
+        for kind in range(4):
+            for page in range(50):
+                result = self.api.get(
+                    f"/calendar/v1/{quote(address, safe='')}/busy-schedule",
+                    params={
+                        "Start": start,
+                        "End": end,
+                        "Timezone": "UTC",
+                        "Type": kind,
+                        "Page": page,
+                        "PageSize": 100,
+                    },
+                )
+                data = result["BusySchedule"]
+                if data["IsDataAccessible"] is not True or not isinstance(
+                    data["BusyTimeSlots"], list
+                ):
+                    raise ProtonError("Availability unknown.")
+                for item in data["BusyTimeSlots"]:
+                    lo, hi = int(item["Start"]), int(item["End"])
+                    if hi <= lo:
+                        raise ProtonError("Invalid interval.")
+                    if lo < end and hi > start:
+                        slots.add((max(start, lo), min(end, hi)))
+                if not data["More"]:
+                    break
+            else:
+                raise ProtonError("Incomplete availability report.")
+        return sorted(slots)
+
     def canonical_emails(self, emails: list[str]) -> dict[str, str]:
         """Ask Proton for the canonical form of each address (for attendee tokens)."""
         wanted = [e for e in emails if e]
@@ -772,6 +854,13 @@ class ProtonMail:
             except ProtonError:
                 continue
         return None
+
+    def review_event(self, calendar_id: str, event_id: str):
+        """Read the stored event, including the unexpanded recurrence fields."""
+        raw = self._raw_event(calendar_id, event_id)
+        if raw.get("ID") != event_id:
+            raise ProtonError("Unexpected event.")
+        return _calendar.decrypt_event(raw, self._calendar_keyring(calendar_id)), _snapshot(raw)
 
     def update_event(
         self,
@@ -942,11 +1031,11 @@ class ProtonMail:
         bundle = self._calendar_keyring(calendar_id)
         cal_key = bundle.armored
         calendar = next(c for c in self.list_calendars() if c["ID"] == calendar_id)
-        member_id = calendar["Members"][0]["ID"]
         mine = {a["ID"] for a in self.addresses()}
         member = next((m for m in calendar["Members"] if m.get("AddressID") in mine), None)
         if member is None:
             raise ProtonError("no member of this calendar matches a signed-in address")
+        member_id = member["ID"]
         my_email = member["Email"].lower()
         signer = self._keys_for_address(member["AddressID"])[0]
         uid = invite.get("uid")
