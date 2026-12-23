@@ -699,15 +699,7 @@ class ProtonMail:
         if rrule:
             if source_card or attendees:
                 raise ProtonError("Use a standalone recurring event without attendees.")
-            if (
-                start.utcoffset() is None
-                or end.utcoffset() is None
-                or end.timestamp() <= start.timestamp()
-            ):
-                raise ProtonError("Expected an increasing timezone-aware time range.")
-            for value in (start, end):
-                if dt.datetime.fromtimestamp(value.timestamp(), value.tzinfo) != value:
-                    raise ProtonError("Nonexistent local time.")
+            _calendar.validate_time_range(start, end)
             _calendar.validate_rule(rrule, start)
         member = self._calendar_member(calendar_id)
         member_id = member["ID"]
@@ -927,8 +919,7 @@ class ProtonMail:
                 raise ProtonError(
                     "Changing all-day or series times requires a calendar-aware editor."
                 )
-            if new_start.tzinfo is None or new_end.tzinfo is None or new_end <= new_start:
-                raise ProtonError("Expected an increasing timezone-aware time range.")
+            _calendar.validate_time_range(new_start, new_end)
             if any(
                 clear_card.values(k)
                 for k in ("DURATION", "RRULE", "RECURRENCE-ID", "EXDATE", "RDATE")
@@ -1199,12 +1190,19 @@ class ProtonMail:
 
             if other(old) != other(parsed):
                 raise ProtonError("Use the typed event tools for time or attendee changes.")
+
+            def property_head(card, prop):
+                # The typed setter preserves an existing head or inserts a bare property.
+                return next((_head(card.lines[i])[0] for i, k in card.keys.items() if k == prop), prop)
+
             changes = {}
             for prop, argument in fields.items():
-                values = parsed.values(prop)
-                if len(values) > 1:
+                values, previous = parsed.values(prop), old.values(prop)
+                if len(values) > 1 or len(previous) > 1:
                     raise ProtonError("Ambiguous property.")
-                if values != old.values(prop):
+                if property_head(parsed, prop) != property_head(old, prop):
+                    raise ProtonError("Editing iCalendar property parameters is unsupported.")
+                if values != previous:
                     changes[argument] = _calendar._unescape(values[0]) if values else ""
             if changes:
                 self.update_event(calendar_id, key, expected_snapshot=snapshot, **changes)
@@ -1213,8 +1211,10 @@ class ProtonMail:
             raise ProtonError("Use the invitation workflow for attendees.")
         starts = [parsed.lines[i] for i, k in parsed.keys.items() if k == "DTSTART"]
         ends = [parsed.lines[i] for i, k in parsed.keys.items() if k == "DTEND"]
-        if len(starts) != 1 or len(ends) != 1:
-            raise ProtonError("Invalid event time.")
+        if len(starts) != 1 or len(ends) != 1 or parsed.values("DURATION"):
+            raise ProtonError("Expected one start and end without a duration.")
+        if ("T" in parsed.values("DTSTART")[0]) != ("T" in parsed.values("DTEND")[0]):
+            raise ProtonError("The start and end must use the same date or date-time type.")
         stack = []
         allowed = {
             (): {"VCALENDAR", "VEVENT"},

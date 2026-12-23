@@ -229,6 +229,7 @@ def test_shared_calendar_delete_uses_own_member_and_checks_response():
     "extra",
     [
         "UID:duplicate",
+        "DURATION:PT1H",
         "RRULE:FREQ=WEEKLY;COUNT=ONE",
         "RRULE:FREQ=YEARLY;UNKNOWN=1",
         "ATTENDEE:mailto:guest@example.org",
@@ -266,3 +267,61 @@ def test_mismatched_private_event_card_is_not_written():
     ):
         client.update_event("cal", "id", summary="New")
     client.api.put.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "before,after",
+    [
+        ("SUMMARY;LANGUAGE=en:Test", "SUMMARY;LANGUAGE=fr:Test"),
+        ("SUMMARY;LANGUAGE=en:Test", "SUMMARY:Different"),
+        ("DESCRIPTION:Test", "DESCRIPTION;LANGUAGE=en:Different"),
+        ("LOCATION:Test", 'LOCATION;ALTREP="https://example.org/":Test'),
+        ("", "SUMMARY;LANGUAGE=fr:Test"),
+    ],
+)
+def test_ical_refuses_parameter_changes_before_writing(before, after):
+    client = ProtonMail(Mock())
+    event = "BEGIN:VEVENT\nUID:test\nDTSTART:20270101T120000Z\nDTEND:20270101T130000Z\n{}\nEND:VEVENT"
+    client.read_ical = Mock(return_value=(event.format(before), "snapshot"))
+    client.update_event = Mock()
+    with pytest.raises(ProtonError, match="parameters"):
+        client.save_ical("cal", event.format(after), "e", "snapshot")
+    client.update_event.assert_not_called()
+
+
+def test_ical_supports_value_change_with_unchanged_parameters():
+    client = ProtonMail(Mock())
+    event = (
+        "BEGIN:VEVENT\nUID:test\nDTSTART:20270101T120000Z\nDTEND:20270101T130000Z\n"
+        "SUMMARY;LANGUAGE=en:Before\nEND:VEVENT"
+    )
+    client.read_ical = Mock(return_value=(event, "snapshot"))
+    client.update_event = Mock()
+    client.save_ical("cal", event.replace("Before", "After"), "e", "snapshot")
+    client.update_event.assert_called_once_with(
+        "cal", "e", expected_snapshot="snapshot", summary="After"
+    )
+
+
+@pytest.mark.parametrize(
+    "end", ["DTEND:20270102T120000Z", "DTEND;VALUE=DATE;TZID=UTC:20270102"]
+)
+def test_ical_does_not_mix_all_day_dates_and_times(end):
+    client = ProtonMail(Mock())
+    client._create_event = Mock(return_value={"id": "new"})
+    data = f"BEGIN:VEVENT\nUID:s\nDTSTART;VALUE=DATE:20270101\n{end}\nEND:VEVENT"
+    with pytest.raises(ProtonError):
+        client.save_ical("cal", data)
+    client._create_event.assert_not_called()
+
+
+def test_time_comparison_uses_instants_during_dst_fold():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    local = ZoneInfo("America/New_York")
+    earlier = datetime(2026, 11, 1, 1, 50, tzinfo=local, fold=0)
+    later = datetime(2026, 11, 1, 1, 10, tzinfo=local, fold=1)
+    calendar.validate_time_range(earlier, later)
+    with pytest.raises(ProtonError):
+        calendar.validate_time_range(later, earlier)

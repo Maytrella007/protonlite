@@ -135,7 +135,8 @@ client.create_event(cal_id, summary="Planning", start=start,
 
 `read_ical(cal_id, event_id)` returns plaintext iCalendar and a snapshot.
 `save_ical(cal_id, text, event_id, snapshot)` accepts edits to the summary, location
-and description. `save_ical(cal_id, text)` creates one standalone event. Use named
+and description values. Keep their property parameters unchanged.
+`save_ical(cal_id, text)` creates one standalone event. Use named
 time zones from the system database. Custom time zone definitions and invitation
 workflows are outside this import path.
 

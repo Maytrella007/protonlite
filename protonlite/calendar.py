@@ -490,6 +490,15 @@ def generate_calendar_key(passphrase: str) -> str:
         shutil.rmtree(home, ignore_errors=True)
 
 
+def validate_time_range(start: _dt.datetime, end: _dt.datetime) -> None:
+    """Compare absolute times, including the repeated hour when clocks move back."""
+    if start.utcoffset() is None or end.utcoffset() is None or end.timestamp() <= start.timestamp():
+        raise ProtonError("Expected an increasing timezone-aware time range.")
+    for value in (start, end):
+        if _dt.datetime.fromtimestamp(value.timestamp(), value.tzinfo) != value:
+            raise ProtonError("Nonexistent local time.")
+
+
 def validate_rule(rule, start):
     import re
     from dateutil.rrule import rrulestr
@@ -532,8 +541,13 @@ def ical_to_datetime(line: str, *, strict=False) -> "object":
     value = value.strip()
     if strict and sum(p.upper().startswith("TZID=") for p in params) > 1:
         raise ValueError("Multiple time zones")
-    if strict and tzid and value.endswith("Z"):
-        raise ValueError("Conflicting time zones")
+    if strict:
+        value_types = [p[6:].upper() for p in params if p.upper().startswith("VALUE=")]
+        expected = "DATE-TIME" if "T" in value else "DATE"
+        if value_types and value_types != [expected]:
+            raise ValueError("Conflicting date type")
+        if tzid and (value.endswith("Z") or expected == "DATE"):
+            raise ValueError("Conflicting time zones")
     if value.endswith("Z"):
         return dt.datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
     if "T" in value:
