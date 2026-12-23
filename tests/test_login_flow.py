@@ -144,3 +144,15 @@ def test_an_abandoned_login_leaves_no_session_file(make_server, tmp_path):
 
     assert not path.exists()
     assert server.log[-1] == DELETE
+
+
+def test_preloaded_verification_is_consumed_even_when_rejected(make_server):
+    server = make_server(spent=("expired",))
+    api = ProtonAPI()
+    api.set_verification_token("expired")
+    assert "x-pm-human-verification-token" not in api._http.headers
+    with pytest.raises(errors.VerificationRejected):
+        api.login("me@proton.me", b"pw")
+    with pytest.raises(HumanVerificationRequired):
+        api.login("me@proton.me", b"pw")
+    assert server.log == [INFO, _auth("expired"), INFO, _auth(None)]

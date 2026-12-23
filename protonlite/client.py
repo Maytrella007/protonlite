@@ -194,14 +194,40 @@ class ProtonMail:
                 write_session(session, path)
 
         api = ProtonAPI(on_session_change=persist, **api_kwargs)
+        from .api import _offered_method
+        from .errors import HumanVerificationRequired
+
+        # One owner prompt budget across authentication and the two bootstrap reads.
+        # Keep answers local to this login, never in the saved session.
+        answered = 0
+        user_verification = None
         if verification_token:
-            api.set_verification_token(verification_token, verification_method or "captcha")
+            user_verification = (verification_token, verification_method or "captcha")
+            api.set_verification_token(*user_verification)
+
+        def answer(challenge: HumanVerificationRequired) -> str:
+            nonlocal answered, user_verification
+            if verification_prompt is None or answered >= verification_rounds:
+                raise challenge
+            answered += 1
+            token = verification_prompt(challenge) or challenge.token
+            user_verification = (token, verification_method or _offered_method(challenge.methods))
+            return token
+
+        def login_get(endpoint, proof=None):
+            try:
+                return api.get(endpoint, _login_verification=proof)
+            except HumanVerificationRequired as challenge:
+                fresh = api._answer_verification(challenge, answer, verification_method)
+            # A second refusal on this read propagates and closes the partial session.
+            return api.get(endpoint, _login_verification=fresh)
+
         auth = api.login(
             username,
             password,
             totp_code=totp_code,
             totp_prompt=totp_prompt,
-            verification_prompt=verification_prompt,
+            verification_prompt=answer if verification_prompt else None,
             verification_method=verification_method,
             verification_rounds=verification_rounds,
         )
@@ -226,8 +252,10 @@ class ProtonMail:
                 key_password = mailbox_password
 
             # One passphrase for every key, derived from the primary user key's salt.
-            salts = {s["ID"]: s["KeySalt"] for s in api.get("/core/v4/keys/salts")["KeySalts"]}
-            user = api.get("/core/v4/users")["User"]
+            # Bridge calls GetUserWithHV before GetSalts. The original verification
+            # applies to user lookup only. Salts must request their own challenge.
+            user = login_get("/core/v4/users", user_verification)["User"]
+            salts = {s["ID"]: s["KeySalt"] for s in login_get("/core/v4/keys/salts")["KeySalts"]}
             primary = _primary_key(user.get("Keys", []))
             salt = salts.get(primary["ID"])
             if not salt:

@@ -11,7 +11,7 @@ from protonlite import cli
 
 INFO = ("POST", "/auth/v4/info")
 TWO_FA = ("POST", "/auth/v4/2fa")
-KEYS = [("GET", "/core/v4/keys/salts"), ("GET", "/core/v4/users"), ("GET", "/core/v4/addresses")]
+KEYS = [("GET", "/core/v4/users"), ("GET", "/core/v4/keys/salts"), ("GET", "/core/v4/addresses")]
 
 
 class _Stdin:

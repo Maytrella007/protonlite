@@ -146,6 +146,7 @@ class ProtonAPI:
         self.timeout = timeout
         self.session = session or Session()
         self._on_session_change = on_session_change
+        self._verification: dict[str, str] = {}
         self._http = requests.Session()
         self._http.headers.update(
             {
@@ -159,13 +160,11 @@ class ProtonAPI:
     # -- plumbing ---------------------------------------------------------
 
     def set_verification_token(self, token: str, method: str = "captcha") -> None:
-        """Carry a verification token a person already completed into later requests.
-
-        Header names are Proton's own (``manager_auth.go``). The token comes
-        from the page Proton points at in :class:`HumanVerificationRequired`.
-        """
-        self._http.headers["x-pm-human-verification-token"] = token
-        self._http.headers["x-pm-human-verification-token-type"] = method
+        """Attach a completed verification to the next login POST only."""
+        self._verification = {
+            "x-pm-human-verification-token": token,
+            "x-pm-human-verification-token-type": method,
+        }
 
     def _auth_headers(self) -> dict[str, str]:
         if not self.session.authenticated:
@@ -185,16 +184,34 @@ class ProtonAPI:
         authenticated: bool = True,
         accept_multiple: bool = False,
         _retry: bool = True,
+        _login_verification: tuple[str, str] | None = None,
     ) -> dict[str, Any]:
         headers = self._auth_headers() if authenticated else {}
+        login_post = method == "POST" and path == "/auth/v4"
+        if login_post:
+            _retry = False
+            # Consume before I/O. Neither failures nor redirects may replay the token.
+            headers.update(self._verification)
+            self._verification = {}
+        if _login_verification is not None:
+            if method != "GET" or path not in ("/core/v4/users", "/core/v4/keys/salts") or not headers:
+                raise ValueError("Verification requires an authenticated login read.")
+            token, kind = _login_verification
+            headers["x-pm-human-verification-token"] = token
+            headers["x-pm-human-verification-token-type"] = kind
+            _retry = False
         response = self._http.request(
             method,
             f"{self.host}{path}",
+            allow_redirects=False,
             json=json_body,
             params=params,
             headers=headers,
             timeout=self.timeout,
         )
+
+        if 300 <= response.status_code < 400:
+            raise APIError(response.status_code, None, "Unexpected redirect.")
 
         if response.status_code == 429:
             delay = int(response.headers.get("Retry-After", "5"))
@@ -410,15 +427,15 @@ class ProtonAPI:
                 answered += 1
                 if prompt is None or answered > rounds:
                     raise
-                self._carry_verification(challenge, prompt, method)
+                self.set_verification_token(*self._answer_verification(challenge, prompt, method))
 
-    def _carry_verification(
+    def _answer_verification(
         self,
         challenge: HumanVerificationRequired,
         prompt: Callable[[HumanVerificationRequired], str | None],
         method: str,
-    ) -> None:
-        """Wait for a person to complete the check, then carry its token."""
+    ) -> tuple[str, str]:
+        """Wait for the owner, then check the deadline before using the answer."""
         token = prompt(challenge) or challenge.token
         # Read the deadline the challenge came with rather than the one it had
         # when it arrived: the prompt is where the time goes.
@@ -428,7 +445,7 @@ class ProtonAPI:
                 "the verification expired before it came back; run the login again "
                 "for a fresh one and complete it without leaving the page waiting"
             )
-        self.set_verification_token(token, method or _offered_method(challenge.methods))
+        return token, method or _offered_method(challenge.methods)
 
     def _settle_second_factor(
         self,
