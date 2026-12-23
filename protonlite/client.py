@@ -1154,9 +1154,16 @@ class ProtonMail:
         name: str | None = None,
         attachment_id: str | None = None,
         index: int | None = None,
+        size_limit: int = 0,
+        required_label: str | None = None,
     ) -> tuple[str, str, bytes]:
         """Download and decrypt one attachment. Returns (name, mime, bytes)."""
         raw = self.api.get(f"/mail/v4/messages/{message_id}")["Message"]
+        if required_label is not None:
+            if raw.get("ID") != message_id:
+                raise ProtonError("Unexpected message returned for attachment.")
+            if required_label not in raw.get("LabelIDs", []):
+                raise ProtonError("Message no longer in selected folder.")
         atts = raw.get("Attachments") or []
         if not atts:
             raise ProtonError("that message has no attachments")
@@ -1175,11 +1182,16 @@ class ProtonMail:
                 raise ProtonError(f"index {index} is out of range (1..{len(atts)})")
         if chosen is None:
             raise ProtonError("no attachment matched")
-        enc = self.api.get_bytes(f"/mail/v4/attachments/{chosen['ID']}")
+        if size_limit and int(chosen.get("Size") or 0) > size_limit:
+            raise ProtonError("Attachment exceeds limit.")
+        enc = self.api.get_bytes(f"/mail/v4/attachments/{chosen['ID']}",
+                                 limit=size_limit + 65536 if size_limit else 0)
         key_packets = base64.b64decode(chosen["KeyPackets"])
         data = crypto.decrypt_attachment(
             key_packets, enc, self._decryption_keys(raw.get("AddressID", ""))
         )
+        if size_limit and len(data) > size_limit:
+            raise ProtonError("Attachment exceeds limit.")
         name_out = chosen.get("Name") or chosen["ID"]
         mime = chosen.get("MIMEType") or "application/octet-stream"
         return name_out, mime, data
@@ -1297,29 +1309,7 @@ class ProtonMail:
             draft_body["Action"] = 1 if reply_all else 0
         draft = self.api.post("/mail/v4/messages", json_body=draft_body)["Message"]
 
-        uploaded: list[tuple[str, bytes]] = []
-        for att in attachments or []:
-            amat = _send.build_attachment(
-                att["data"], address["Keys"][0]["PrivateKey"], signer=signer
-            )
-            info = self.api.post_multipart(
-                "/mail/v4/attachments",
-                data={
-                    "Filename": att["name"],
-                    "MessageID": draft["ID"],
-                    "MIMEType": att.get("mime") or "application/octet-stream",
-                    # An inline image carries a Content-ID the HTML body points
-                    # at with <img src="cid:...">; a plain file has neither.
-                    "ContentID": att.get("content_id") or "",
-                    "Disposition": "inline" if att.get("inline") else "attachment",
-                },
-                files={
-                    "KeyPackets": ("keypackets", amat.key_packets, "application/octet-stream"),
-                    "DataPacket": ("datapacket", amat.data_packet, "application/octet-stream"),
-                    "Signature": ("signature", amat.signature, "application/octet-stream"),
-                },
-            )
-            uploaded.append((info["Attachment"]["ID"], amat.session_key))
+        uploaded = self._upload_draft_attachments(draft, address, signer, attachments)
 
         internal, external = self._recipient_entries(material, recipients, uploaded)
         packages: list[dict[str, Any]] = []
@@ -1363,6 +1353,33 @@ class ProtonMail:
         sent = payload.get("Sent") or payload.get("Message") or draft
         return MessageSummary.from_api(sent)
 
+    def _upload_draft_attachments(self, draft, address, signer, attachments):
+        uploaded: list[tuple[str, bytes]] = []
+        for att in attachments or []:
+            amat = _send.build_attachment(
+                att["data"], address["Keys"][0]["PrivateKey"], signer=signer
+            )
+            info = self.api.post_multipart(
+                "/mail/v4/attachments",
+                data={
+                    "Filename": att["name"],
+                    "MessageID": draft["ID"],
+                    "MIMEType": att.get("mime") or "application/octet-stream",
+                    # An inline image carries a Content-ID the HTML body points
+                    # at with <img src="cid:...">; a plain file has neither.
+                    "ContentID": att.get("content_id") or "",
+                    "Disposition": "inline" if att.get("inline") else "attachment",
+                },
+                files={
+                    "KeyPackets": ("keypackets", amat.key_packets, "application/octet-stream"),
+                    "DataPacket": ("datapacket", amat.data_packet, "application/octet-stream"),
+                    "Signature": ("signature", amat.signature, "application/octet-stream"),
+                },
+            )
+            uploaded.append((info["Attachment"]["ID"], amat.session_key))
+
+        return uploaded
+
     def save_draft(
         self,
         *,
@@ -1375,6 +1392,7 @@ class ProtonMail:
         mime_type: str = "text/plain",
         parent_id: str = "",
         reply_all: bool = False,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> MessageSummary:
         """Save a draft in the account's Drafts folder without sending it.
 
@@ -1404,7 +1422,11 @@ class ProtonMail:
             draft_body["ParentID"] = parent_id
             draft_body["Action"] = 1 if reply_all else 0
         draft = self.api.post("/mail/v4/messages", json_body=draft_body)["Message"]
-        return MessageSummary.from_api(draft)
+        uploaded = self._upload_draft_attachments(draft, address, signer, attachments)
+        summary = MessageSummary.from_api(draft)
+        # The draft response predates the separate attachment uploads.
+        summary.num_attachments += len(uploaded)
+        return summary
 
     def unread_count(self, label: str = "inbox") -> int:
         label_id = SYSTEM_LABELS.get(label, label)

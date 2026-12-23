@@ -24,6 +24,7 @@ import requests
 
 from . import srp
 from .errors import (
+    ProtonError,
     APIError,
     AuthError,
     HumanVerificationRequired,
@@ -257,21 +258,26 @@ class ProtonAPI:
     def get(self, path: str, **kwargs: Any) -> dict[str, Any]:
         return self.request("GET", path, **kwargs)
 
-    def get_bytes(self, path: str, params: dict[str, Any] | None = None, *, _retry: bool = True) -> bytes:
-        """Fetch a raw, non-JSON body such as an attachment's encrypted data."""
-        response = self._http.request(
-            "GET",
-            f"{self.host}{path}",
-            params=params,
-            headers=self._auth_headers(),
-            timeout=self.timeout,
-        )
-        if response.status_code == 401 and _retry and self.session.refresh_token:
-            self.refresh()
-            return self.get_bytes(path, params, _retry=False)
-        if not response.ok:
-            raise APIError(response.status_code, None, response.text[:200])
-        return response.content
+    def get_bytes(
+        self, path: str, params: dict[str, Any] | None = None, *, limit: int = 0, _retry: bool = True
+    ) -> bytes:
+        """Stream a raw attachment with an optional encrypted size cap."""
+        with self._http.request(
+            "GET", f"{self.host}{path}", params=params, stream=True,
+            headers=self._auth_headers(), timeout=self.timeout, allow_redirects=False,
+        ) as response:
+            if response.status_code == 200:
+                result = bytearray()
+                for chunk in response.iter_content(65536):
+                    if limit and len(result) + len(chunk) > limit:
+                        raise ProtonError("Attachment exceeds limit.")
+                    result.extend(chunk)
+                return bytes(result)
+            if response.status_code != 401 or not _retry or not self.session.refresh_token:
+                raise APIError(response.status_code, None, "Attachment unavailable.")
+        # Release the streaming connection before requesting a fresh token.
+        self.refresh()
+        return self.get_bytes(path, params, limit=limit, _retry=False)
 
     def post_multipart(
         self, path: str, data: dict[str, Any], files: dict[str, Any], *, _retry: bool = True
