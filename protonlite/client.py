@@ -649,6 +649,7 @@ class ProtonMail:
                 fresh.get("UID") != raw.get("UID")
                 or fresh.get("ID") != event_id
                 or verified["ID"] != ident
+                or verified["Token"] != current["Token"]
                 or verified["Status"] != status
             ):
                 raise ProtonError("Response not confirmed. Inspect the event.")
@@ -674,9 +675,12 @@ class ProtonMail:
                         "PageSize": 100,
                     },
                 )
-                data = result["BusySchedule"]
-                if data["IsDataAccessible"] is not True or not isinstance(
-                    data["BusyTimeSlots"], list
+                data = result.get("BusySchedule")
+                if (
+                    not isinstance(data, dict)
+                    or data.get("IsDataAccessible") is not True
+                    or not isinstance(data.get("BusyTimeSlots"), list)
+                    or data.get("More") not in (0, 1)
                 ):
                     raise ProtonError("Availability unknown.")
                 for item in data["BusyTimeSlots"]:

@@ -12,6 +12,7 @@ def invitation(raw, bundle, attendee):
     if raw.get("IsOrganizer") != 0 or raw.get("RecurrenceID") is not None:
         raise ProtonError("Expected a series master invitation.")
     organizers, matches = [], []
+    other_tokens = set()
     uid = raw.get("UID")
     if not uid:
         raise ProtonError("Missing invitation UID.")
@@ -38,12 +39,13 @@ def invitation(raw, bundle, attendee):
                 continue
             line = card.lines[index]
             head, _ = _head(line)
-            if line[len(head) + 1 :].casefold() != "mailto:" + attendee.casefold():
-                continue
             params = re.split(r';(?=(?:[^"]*"[^"]*")*[^"]*$)', head)
             tokens = [
                 p.split("=", 1)[1].strip('"') for p in params if p.upper().startswith("X-PM-TOKEN=")
             ]
+            if line[len(head) + 1 :].casefold() != "mailto:" + attendee.casefold():
+                other_tokens.update(tokens)
+                continue
             if len(tokens) != 1 or not tokens[0]:
                 raise ProtonError("Missing or ambiguous attendee token.")
             matches.append(tokens[0])
@@ -53,6 +55,8 @@ def invitation(raw, bundle, attendee):
         or len(matches) != 1
     ):
         raise ProtonError("Expected one organizer and one exact attendee.")
+    if matches[0] in other_tokens:
+        raise ProtonError("Multiple attendees share this token.")
     info = raw.get("AttendeesInfo") or {}
     if info.get("MoreAttendees"):
         raise ProtonError("Incomplete attendee list.")

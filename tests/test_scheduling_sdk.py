@@ -88,3 +88,38 @@ def test_busy_slots_require_every_page():
     with pytest.raises(ProtonError, match="Incomplete"):
         client.busy_slots("user@example.org", 1, 100)
     assert client.api.get.call_count == 50
+
+
+def test_rsvp_requires_a_token_unique_across_addresses():
+    client = ProtonMail(Mock())
+    client.addresses = Mock(return_value=[{"Email": "me@example.org", "Status": 1}])
+    client._calendar_keyring = Mock()
+    card = calendar.vevent(
+        "uid",
+        [
+            ("ORGANIZER", "mailto:org@example.org"),
+            calendar.attendee_property("me@example.org", "same"),
+            calendar.attendee_property("other@example.org", "same"),
+        ],
+    )
+    raw = {
+        "ID": "e",
+        "IsOrganizer": 0,
+        "UID": "uid",
+        "SharedEvents": [{"Type": 2, "Data": card}],
+        "Attendees": [{"ID": "person", "Token": "same", "Status": 0}],
+    }
+    client._raw_event = Mock(return_value=raw)
+    with pytest.raises(ProtonError, match="token"):
+        client.rsvp_event("cal", "e", "me@example.org", "accepted", _snapshot(raw))
+    client.api.put.assert_not_called()
+
+
+@pytest.mark.parametrize("more", [None, "", 2])
+def test_invalid_pagination_cannot_imply_free(more):
+    client = ProtonMail(Mock())
+    client.api.get.return_value = {
+        "BusySchedule": {"IsDataAccessible": True, "BusyTimeSlots": [], "More": more}
+    }
+    with pytest.raises(ProtonError, match="unknown"):
+        client.busy_slots("user@example.org", 1, 100)
