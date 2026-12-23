@@ -95,8 +95,13 @@ def _unescape(value: str) -> str:
 def _fields(ical: str) -> dict[str, str]:
     """Pull the content fields out of a VEVENT body (last value wins)."""
     found: dict[str, str] = {}
+    in_alarm = False
     for line in _unfold(ical):
-        if ":" not in line:
+        if line.upper() == "BEGIN:VALARM":
+            in_alarm = True
+        elif line.upper() == "END:VALARM":
+            in_alarm = False
+        if in_alarm or ":" not in line:
             continue
         name, value = line.split(":", 1)
         key = name.split(";", 1)[0].upper()
@@ -142,7 +147,7 @@ def decrypt_event(raw: dict, calendar_bundle: KeyBundle) -> CalendarEvent:
         description=fields.get("DESCRIPTION", ""),
         organizer=fields.get("ORGANIZER", ""),
         rrule=raw.get("RRule") or fields.get("RRULE", ""),
-        num_attendees=len(raw.get("Attendees") or []),
+        num_attendees=len((raw.get("AttendeesInfo") or {}).get("Attendees") or raw.get("Attendees") or []),
         uid=raw.get("UID") or "",
         recurrence_id=(
             int(raw["RecurrenceID"]) if raw.get("RecurrenceID") is not None else None
@@ -292,7 +297,7 @@ def vevent(uid: str, properties: list[tuple[str, str]]) -> str:
     which pass a pre-formatted value). UID is always included to tie the cards of
     one event together.
     """
-    raw_value_props = ("DTSTART", "DTEND", "DTSTAMP", "ORGANIZER", "ATTENDEE", "SEQUENCE")
+    raw_value_props = ("DTSTART", "DTEND", "DTSTAMP", "ORGANIZER", "ATTENDEE", "SEQUENCE", "RRULE")
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "BEGIN:VEVENT", f"UID:{uid}"]
     for name, value in properties:
         bare = name.split(";", 1)[0].upper()
@@ -485,7 +490,34 @@ def generate_calendar_key(passphrase: str) -> str:
         shutil.rmtree(home, ignore_errors=True)
 
 
-def ical_to_datetime(line: str) -> "object":
+def validate_rule(rule, start):
+    import re
+    from dateutil.rrule import rrulestr
+
+    if not isinstance(rule, str) or len(rule) > 1024 or not re.fullmatch("[A-Z0-9=;,+-]+", rule):
+        raise ProtonError("Invalid recurrence rule.")
+    fields = {}
+    for pair in rule.split(";"):
+        key, _, value = pair.partition("=")
+        if key in fields or not value or key in {"BYSECOND", "BYMINUTE", "BYHOUR"}:
+            raise ProtonError("Unsupported recurrence field.")
+        fields[key] = value
+    if (
+        fields.get("FREQ") not in {"DAILY", "WEEKLY", "MONTHLY", "YEARLY"}
+        or ("COUNT" in fields and "UNTIL" in fields)
+        or any(
+            not fields.get(k, "1").isdigit() or int(fields.get(k, "1")) <= 0
+            for k in ("COUNT", "INTERVAL")
+        )
+    ):
+        raise ProtonError("Invalid recurrence rule.")
+    try:
+        rrulestr(rule, dtstart=start)
+    except (ValueError, TypeError, OverflowError, KeyError) as exc:
+        raise ProtonError("Invalid recurrence rule.") from exc
+
+
+def ical_to_datetime(line: str, *, strict=False) -> "object":
     """Parse a DTSTART/DTEND property line to an aware datetime.
 
     Handles a trailing Z (UTC), a TZID parameter (resolved with zoneinfo), or a
@@ -496,7 +528,12 @@ def ical_to_datetime(line: str) -> "object":
     name, value = line.split(":", 1)
     params = name.split(";")[1:]
     tzid = next((p[5:] for p in params if p.upper().startswith("TZID=")), "")
+    tzid = tzid.strip('"')
     value = value.strip()
+    if strict and sum(p.upper().startswith("TZID=") for p in params) > 1:
+        raise ValueError("Multiple time zones")
+    if strict and tzid and value.endswith("Z"):
+        raise ValueError("Conflicting time zones")
     if value.endswith("Z"):
         return dt.datetime.strptime(value, "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
     if "T" in value:
@@ -507,9 +544,13 @@ def ical_to_datetime(line: str) -> "object":
         try:
             from zoneinfo import ZoneInfo
 
-            return naive.replace(tzinfo=ZoneInfo(tzid))
+            local = naive.replace(tzinfo=ZoneInfo(tzid))
+            if strict and local.astimezone(dt.timezone.utc).astimezone(local.tzinfo) != local:
+                raise ValueError("Nonexistent local time")
+            return local
         except Exception:
-            pass
+            if strict:
+                raise
     return naive.replace(tzinfo=dt.timezone.utc)
 
 
@@ -605,3 +646,25 @@ def calendar_keyring(client, calendar_id: str) -> KeyBundle:
         raise ProtonError("this calendar has no key to unlock")
     key = keys[0]
     return KeyBundle(id=key["ID"], armored=key["PrivateKey"], passphrase=calendar_pass)
+
+
+def editable_cards(raw, bundle):
+    """Open both halves strictly, preserving the original event representation."""
+    from .cardedit import Card
+
+    cards = {}
+    for row in raw["SharedEvents"]:
+        kind = row["Type"]
+        if kind not in (2, 3) or kind in cards:
+            raise ProtonError("Unsupported shared calendar card layout.")
+        data = row["Data"]
+        if kind == 3:
+            data = crypto.decrypt_attachment(
+                base64.b64decode(raw["SharedKeyPacket"]), base64.b64decode(data), [bundle]
+            ).decode("utf-8")
+        cards[kind] = Card(data, "VEVENT")
+    if set(cards) != {2, 3} or len(cards[2].values("UID")) != 1:
+        raise ProtonError("Missing event card or UID.")
+    if not cards[2].values("UID")[0] or cards[2].values("UID") != cards[3].values("UID"):
+        raise ProtonError("Conflicting event UIDs.")
+    return cards[2], cards[3]
