@@ -43,7 +43,22 @@ def split_vcard(content, *, creating=True):
     return uid, part(public), part(private) if len(private) > 2 else None
 
 
-def created_contact_id(row):
+def created_contact_ids(result, count):
+    """A successful HTTP response can contain individual contact rejections."""
+    if not isinstance(result, dict):
+        raise ContactCreateError()
+    if result.get("Code") not in (None, 1000, 1001) or result.get("Error"):
+        raise ContactCreateError(result.get("Code"))
+    rows = result.get("Responses")
+    if not isinstance(rows, list) or len(rows) != count:
+        raise ContactCreateError()
+    ids = [_created_contact_id(row) for row in rows]
+    if len(set(ids)) != count:
+        raise ContactCreateError()
+    return ids
+
+
+def _created_contact_id(row):
     if not isinstance(row, dict):
         raise ContactCreateError()
     if row.get("Code") not in (None, 1000) or row.get("Error"):

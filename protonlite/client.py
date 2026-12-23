@@ -1182,7 +1182,20 @@ class ProtonMail:
             wait_for_posts(jobs)
         # All submitted jobs have finished. Keep positive acknowledgements even
         # when a different request timed out. No failed request is replayed here.
-        failures = [error for job in jobs if (error := job.exception()) is not None]
+        failures = {}
+        owners = {}
+        ids = []
+        for position, job in enumerate(jobs, 1):
+            if (failure := job.exception()) is not None:
+                failures[position] = failure
+                continue
+            for ident in job.result():
+                # A repeated ID makes both requests ambiguous, even if each
+                # response appeared complete on its own.
+                if ident in owners:
+                    failures[position] = failures[owners[ident]] = ContactCreateError()
+                owners[ident] = position
+                ids.append(ident)
         if failures:
             from .errors import ContactBatchError
 
@@ -1195,21 +1208,16 @@ class ProtonMail:
                     return (0, 0)
                 return (3, 0)
 
-            cause = max(failures, key=priority)
+            cause = max(failures.values(), key=priority)
             error = ContactBatchError(cause, len(jobs) - len(failures), len(jobs))
             # One-based positions only. The importer must never replay a chunk
             # acknowledged by Proton even if the next inventory is stale.
-            error.unconfirmed = [i for i, job in enumerate(jobs, 1) if job.exception() is not None]
+            error.unconfirmed = sorted(failures)
             raise error from None
-        ids = [ident for job in jobs for ident in job.result()]
-        if len(set(ids)) != len(ids):
-            raise ContactCreateError()
         return ids
 
     def _post_contacts(self, batch, *, contact_import=False):
-        from .errors import ContactCreateError
-
-        from .vcard import created_contact_id
+        from .vcard import created_contact_ids
 
         body = {"Contacts": [{"Cards": cards} for cards in batch], "Overwrite": 0, "Labels": 0}
         if contact_import:
@@ -1220,19 +1228,7 @@ class ProtonMail:
             accept_multiple=True,
             **({"contact_import": True} if contact_import else {}),
         )
-        # HTTP success can still contain a per-contact rejection. Never echo
-        # Response.Error or the submitted card, even when the response is malformed.
-        if not isinstance(result, dict):
-            raise ContactCreateError()
-        if result.get("Code") not in (None, 1000, 1001) or result.get("Error"):
-            raise ContactCreateError(result.get("Code"))
-        rows = result.get("Responses")
-        if not isinstance(rows, list) or len(rows) != len(batch):
-            raise ContactCreateError()
-        ids = [created_contact_id(row) for row in rows]
-        if len(set(ids)) != len(ids):
-            raise ContactCreateError()
-        return ids
+        return created_contact_ids(result, len(batch))
 
     def delete_contacts(self, contact_ids: Iterable[str]) -> int:
         """Delete contacts for good. Proton keeps no trash for contacts."""

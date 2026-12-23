@@ -183,3 +183,32 @@ def test_no_automatic_import_replay(code):
     assert client._http.request.call_args.kwargs["allow_redirects"] is False
     if code == 429:
         assert err.value.retry_after == 12
+
+
+def test_duplicate_ids_across_requests_preserve_partial_batch_diagnostics():
+    from contextlib import nullcontext
+    from protonlite.errors import ContactBatchError
+
+    client = ProtonMail(Mock())
+    client._user_keys = Mock(return_value=[object()])
+    vcards = [f"BEGIN:VCARD\nVERSION:4.0\nUID:{i}\nFN:X\nEND:VCARD" for i in range(21)]
+
+    def reply(chunk, **kwargs):
+        if chunk[0] == "20":
+            return ["3"]
+        return chunk
+
+    client._post_contacts = Mock(side_effect=reply)
+    with (
+        patch.object(contacts.crypto, "unlocked", return_value=nullcontext(object())),
+        patch.object(
+            contacts,
+            "make_cards",
+            side_effect=lambda public, *a, **kw: public.split("UID:")[1].splitlines()[0],
+        ),
+        pytest.raises(ContactBatchError) as error,
+    ):
+        client.create_vcards(vcards)
+    assert error.value.unconfirmed == [1, 3]
+    assert error.value.acknowledged == 1
+    assert client._post_contacts.call_count == 3
