@@ -104,9 +104,21 @@ def _gpg(target: Path, data: bytes, encrypt: bool) -> bytes:
     if not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", fingerprint):
         raise ValueError("Use session.<full owner key fingerprint>.gpg")
     args = ["gpg", "--no-options", "--batch", "--no-tty", "--output", "-"]
-    args += ["--recipient", fingerprint, "--encrypt"] if encrypt else ["--decrypt"]
-    result = subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            timeout=60, check=True)
+    if encrypt:
+        args += ["--recipient", fingerprint, "--encrypt"]
+    else:
+        args += ["--status-fd", "2", "--decrypt"]
+    result = subprocess.run(
+        args, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60, check=True
+    )
+    if not encrypt:
+        # Decrypt can use any local key. Check GnuPG's DECRYPTION_KEY status
+        # before a refresh can re-encrypt a renamed file to the wrong recipient.
+        expected = fingerprint.upper().encode("ascii")
+        keys = [line.split()[2:4] for line in result.stderr.splitlines()
+                if line.startswith(b"[GNUPG:] DECRYPTION_KEY ")]
+        if len(keys) != 1 or expected not in keys[0]:
+            raise SessionExpired("The session recipient does not match the selected key.")
     if not result.stdout:
         raise SessionExpired("Unable to open the protected session.")
     return result.stdout

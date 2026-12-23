@@ -17,7 +17,8 @@ def test_encrypted_storage_and_refresh(tmp_path):
             assert args[args.index("--recipient") + 1] == "A" * 40
             store[b"ciphertext"] = input
             return SimpleNamespace(stdout=b"ciphertext")
-        return SimpleNamespace(stdout=store[input])
+        status = b"[GNUPG:] DECRYPTION_KEY " + b"B" * 40 + b" " + b"A" * 40 + b" u\n"
+        return SimpleNamespace(stdout=store[input], stderr=status)
 
     with patch("subprocess.run", side_effect=fake_gpg):
         api.write_session(session, target)
@@ -71,6 +72,10 @@ def test_gpg_roundtrip(tmp_path):
         api.write_session(fixture, path)
         assert b"private-fixture" not in path.read_bytes()
         assert api.read_session(path) == fixture
+        renamed = tmp_path / ("session." + "0" * 40 + ".gpg")
+        path.rename(renamed)
+        with pytest.raises(api.SessionExpired, match="recipient"):
+            api.read_session(renamed)
 
 
 def test_unsafe_session_files(tmp_path):
@@ -89,3 +94,31 @@ def test_unsafe_session_files(tmp_path):
     with pytest.raises(ValueError):
         api.write_session(api.Session(), tmp_path / "bad.gpg")
     assert not (tmp_path / "bad.gpg").exists()
+
+
+def test_storage_failure_revokes_new_login_and_keeps_previous_session(make_server, tmp_path):
+    from protonlite import ProtonMail
+
+    server = make_server()
+    path = tmp_path / ("session." + "A" * 40 + ".gpg")
+    path.write_bytes(b"previous")
+    with patch("protonlite.api._gpg", side_effect=OSError("unavailable")), pytest.raises(OSError):
+        ProtonMail.login(
+            "me@proton.me", b"pw", session_path=path, totp_code=server.totp_code,
+            verification_prompt=lambda challenge: challenge.token,
+        )
+    assert server.log[-1] == ("DELETE", "/auth/v4")
+    assert path.read_bytes() == b"previous"
+
+
+def test_decryption_requires_the_named_recipient(tmp_path):
+    path = tmp_path / ("session." + "A" * 40 + ".gpg")
+    path.write_bytes(b"ciphertext")
+    path.chmod(0o600)
+    other = b"B" * 40
+    result = SimpleNamespace(
+        stdout=api.Session(uid="test").to_json().encode(),
+        stderr=b"[GNUPG:] DECRYPTION_KEY " + other + b" " + other + b" u\n",
+    )
+    with patch("subprocess.run", return_value=result), pytest.raises(api.SessionExpired):
+        api.read_session(path)
