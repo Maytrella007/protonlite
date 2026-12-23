@@ -239,11 +239,11 @@ class ProtonMail:
             client = cls(api, session_path=path)
             client._user = user
             client._open_the_keys(two_password=two_password)
+            opened = True
+            persist(api.session)
         except BaseException:
             api._abandon_partial_session()
             raise
-        opened = True
-        persist(api.session)
         return client
 
     def _open_the_keys(self, *, two_password: bool) -> None:
