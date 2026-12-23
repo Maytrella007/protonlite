@@ -1043,7 +1043,7 @@ class ProtonMail:
     # -- drive (read) -----------------------------------------------------
 
     def drive(self) -> "_drive.DriveReader":
-        """A read-only view of this account's Proton Drive."""
+        """A path-based view of this account's Proton Drive."""
         return _drive.DriveReader(self)
 
     # -- contacts (read) --------------------------------------------------
